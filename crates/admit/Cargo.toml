@@ -1,0 +1,13 @@
+[package]
+name = "admit"
+description = "A memory door compiled into your programs: heavy work starts only if every ceiling adds up, then runs under a kernel hard limit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+admit-decide.workspace = true

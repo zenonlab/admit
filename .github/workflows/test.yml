@@ -1,0 +1,38 @@
+# The whole suite on the systems admit promises (Linux, macOS, Windows), on every push to main, on pull
+# requests and on demand. Public repository: Actions minutes are free, all three run every time.
+name: test
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", ".github/workflows/test.yml"]
+  pull_request:
+    paths: ["crates/**", "Cargo.toml", "Cargo.lock", ".github/workflows/test.yml"]
+  workflow_dispatch:
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 — pinned 2026-12-04
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --locked -q
+        env:
+          RUSTFLAGS: -D warnings
+  # Linux's hard ceiling is a systemd scope: proven as root (the system manager), where it is REQUIRED.
+  linux-ceiling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 — pinned 2026-12-04
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --locked -q --no-run
+      - run: for t in target/debug/deps/door-*; do case $t in *.d) ;; *) sudo env ADMIT_REQUIRE_CEILING=1 "$t" --test-threads=1;; esac; done

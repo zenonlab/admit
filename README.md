@@ -1,0 +1,48 @@
+# admit: a memory door compiled into your programs
+
+A machine with no page file freezes when the sum of what its programs commit reaches its RAM. Watching
+memory cannot prevent it: a build commits gigabytes between two looks. An addition can.
+
+`admit` is a Rust library (std only, no daemon, no process of its own). A program that starts heavy work
+calls `admit::run` instead of `Command::spawn`:
+
+```rust
+let req = admit::Request { name: "build", max_mb: 4096, wait: true, windows_creation_flags: 0 };
+let mut job = admit::run(&req, "cargo", |c| { c.args(["build", "--release"]); })?;
+let status = job.wait()?;
+```
+
+The job starts only if
+
+    memory left >= what every running job and every reserved process may still take + max_mb + floor
+
+and then runs under a kernel hard limit of `max_mb`: over it the kernel stops that job, never the machine.
+Every term is a ceiling the kernel enforces, so the addition stays true whatever the jobs do.
+
+| | memory left | hard ceiling | waiting for room |
+| --- | --- | --- | --- |
+| Windows | min(commit left, RAM available) | job object `JobMemoryLimit`, kill on close | `WaitForMultipleObjects` on the holders |
+| Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + `poll` |
+| macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` |
+
+Programs share the count through a ledger (one small file per running job, removed by the next reader
+once its process is gone) and one machine lock held only while deciding (milliseconds).
+
+## The machine file
+`%ProgramData%\admit\machine.conf` (Windows), `/etc/admit.conf` (Unix), or the file `ADMIT_MACHINE_CONF`
+names. Absent: a 3072 MB floor and no reserve.
+
+    floor-mb 4096                 # kept for the human's own programs
+    reserve vmmemWSL 10240        # a process that grows outside admit up to a cap the kernel enforces
+    reserve RamDyn.exe 12288      # (a VM capped by its hypervisor, a RAM disk capped by its size)
+
+A reserved process counts its cap minus what it already holds. An unknown key, a repeated `floor-mb` or a
+bad number is refused by name, never defaulted.
+
+## What it does not cover
+Programs that do not call `admit` and have no reserve line (a browser, a game) are covered by the floor
+only. On macOS the addition holds at start but no per-job ceiling exists for a user process.
+
+## Tests
+`cargo test` runs the pure decisions and, on the real OS, a refusal, a holder counted by the next door,
+waiting that ends when the holder exits, and a job stopped by its ceiling while one under it finishes.

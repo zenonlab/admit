@@ -1,0 +1,108 @@
+//! The door on the real OS: a refusal by addition, a running job counted by the next door, a kernel ceiling
+//! that stops a job over it (and lets one under it finish), waiting that ends when a holder exits.
+//! The children are THIS test binary, run as `eater` with a role in ADMIT_TEST_ROLE.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+const ROLE: &str = "ADMIT_TEST_ROLE";
+
+/// The child's body: `eat:<MB>` commits and touches that much then exits 0; `hold` waits for stdin's end.
+#[test]
+fn eater() {
+    match std::env::var(ROLE).as_deref() {
+        Ok(r) if r.starts_with("eat:") => {
+            let mb: usize = r[4..].parse().unwrap();
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact(mb << 20).is_err() {
+                std::process::exit(3);
+            }
+            v.resize(mb << 20, 1);
+            assert_eq!(v[v.len() / 2], 1);
+        }
+        Ok("hold") => {
+            let mut s = String::new();
+            let _ = std::io::stdin().read_to_string(&mut s);
+        }
+        _ => {}
+    }
+}
+
+fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
+    let role = role.to_string();
+    move |c: &mut Command| {
+        c.args(["--exact", "eater", "--test-threads=1", "--quiet"]).env(ROLE, role).stdout(Stdio::null()).stderr(Stdio::null());
+    }
+}
+
+fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
+    admit::Request { name, max_mb, wait, windows_creation_flags: 0 }
+}
+
+#[test]
+fn door() {
+    let base = std::env::temp_dir().join(format!("admit-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let conf = base.join("machine.conf");
+    std::fs::write(&conf, "floor-mb 0\n").unwrap();
+    // SAFETY: set once, before any thread of this test reads them; `eater` never reads them.
+    unsafe {
+        std::env::set_var("ADMIT_MACHINE_CONF", &conf);
+        std::env::set_var("ADMIT_LEDGER", base.join("ledger"));
+    }
+    let me = std::env::current_exe().unwrap();
+    let left = admit::memory_left_mb().expect("memory left readable on every supported OS");
+    assert!(left > 2_500, "test needs 2.5 GB free, has {left} MB");
+
+    // 1. Refusal by addition: asking more than the machine has.
+    match admit::run(&req("too big", left + 1_000_000, false), &me, child("eat:1")) {
+        Err(admit::Error::Refused(r)) => assert!(r.to_string().contains("asked"), "{r}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a job bigger than the machine started"),
+    }
+
+    // 2. A running job is counted by the next door (its whole ceiling minus its use).
+    let mut holder = admit::run(&req("holder", 2_000, false), &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("holder admitted");
+    let held = admit::holders(&admit::settings().unwrap());
+    assert!(held.iter().any(|h| h.name.starts_with("holder") && h.max_mb == 2_000), "{held:?}");
+    let now = admit::memory_left_mb().unwrap();
+    match admit::run(&req("squeezed", now.saturating_sub(1_000), false), &me, child("eat:1")) {
+        Err(admit::Error::Refused(r)) => assert!(r.to_string().contains("holder"), "{r}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a job started although the holder's ceiling did not fit beside it"),
+    }
+
+    // 3. Waiting ends when the holder exits; the same job is then admitted.
+    let stdin = holder.child().stdin.take().unwrap();
+    let t = std::thread::spawn(move || {
+        let mut j = admit::run(&req("waiter", 200, true), std::env::current_exe().unwrap(), child("eat:1")).expect("admitted after the holder ended");
+        j.wait().unwrap().success()
+    });
+    drop(stdin);
+    assert!(holder.wait().unwrap().success());
+    drop(holder);
+    assert!(t.join().unwrap());
+
+    // 4. The kernel ceiling: over it the job is stopped, under it the job ends well.
+    let mut over = admit::run(&req("over", 64, false), &me, child("eat:400")).expect("admitted");
+    let enforced = over.ceiling_enforced();
+    // Windows always; Linux where the CI runs it as root under systemd (ADMIT_REQUIRE_CEILING): never optional there.
+    assert!(enforced || !(cfg!(windows) || std::env::var_os("ADMIT_REQUIRE_CEILING").is_some()), "kernel ceiling missing where it is promised");
+    let over_ok = over.wait().unwrap().success();
+    if enforced {
+        assert!(!over_ok, "a job went past its kernel ceiling");
+    } else {
+        eprintln!("admit: no kernel ceiling on this machine (declared): over-ceiling job ended {over_ok}");
+    }
+    let mut under = admit::run(&req("under", 1_200, false), &me, child("eat:400")).expect("admitted");
+    assert!(under.wait().unwrap().success(), "a job under its ceiling failed");
+
+    drop(over);
+    drop(under);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -1,0 +1,356 @@
+//! Windows: commit left (GlobalMemoryStatusEx), processes by name (Toolhelp), their private commit
+//! (GetProcessMemoryInfo), the hard ceiling (a named job object with JOB_OBJECT_LIMIT_JOB_MEMORY and
+//! KILL_ON_JOB_CLOSE), the machine lock (a Global named mutex), waiting (WaitForMultipleObjects).
+//! Signatures and structures from Microsoft's Win32 documentation; every call writes only into locals of
+//! the size given.
+#![allow(unsafe_code, non_snake_case, clippy::upper_case_acronyms)]
+
+use std::ffi::{OsStr, c_void};
+use std::fs;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+type HANDLE = *mut c_void;
+const INVALID: HANDLE = -1isize as HANDLE;
+
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended: u64,
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    pri: i32,
+    flags: u32,
+    exe: [u16; 260],
+}
+
+#[repr(C)]
+struct ThreadEntry32 {
+    size: u32,
+    usage: u32,
+    tid: u32,
+    owner: u32,
+    base_pri: i32,
+    delta_pri: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryCounters {
+    cb: u32,
+    faults: u32,
+    peak_ws: usize,
+    ws: usize,
+    peak_paged: usize,
+    paged: usize,
+    peak_nonpaged: usize,
+    nonpaged: usize,
+    pagefile: usize,
+    peak_pagefile: usize,
+    private: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BasicLimit {
+    per_process_time: i64,
+    per_job_time: i64,
+    flags: u32,
+    min_ws: usize,
+    max_ws: usize,
+    active_processes: u32,
+    affinity: usize,
+    priority: u32,
+    scheduling: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ExtendedLimit {
+    basic: BasicLimit,
+    io: [u64; 6],
+    process_memory: usize,
+    job_memory: usize,
+    peak_process_memory: usize,
+    peak_job_memory: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(b: *mut MemoryStatusEx) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+    fn Process32FirstW(s: HANDLE, e: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(s: HANDLE, e: *mut ProcessEntry32W) -> i32;
+    fn Thread32First(s: HANDLE, e: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(s: HANDLE, e: *mut ThreadEntry32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+    fn OpenThread(access: u32, inherit: i32, tid: u32) -> HANDLE;
+    fn ResumeThread(t: HANDLE) -> u32;
+    fn K32GetProcessMemoryInfo(p: HANDLE, c: *mut MemoryCounters, cb: u32) -> i32;
+    fn GetProcessTimes(p: HANDLE, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    fn GetExitCodeProcess(p: HANDLE, code: *mut u32) -> i32;
+    fn CloseHandle(h: HANDLE) -> i32;
+    fn CreateMutexW(attr: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
+    fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    fn WaitForMultipleObjects(n: u32, h: *const HANDLE, all: i32, ms: u32) -> u32;
+    fn ReleaseMutex(h: HANDLE) -> i32;
+    fn CreateJobObjectW(attr: *mut c_void, name: *const u16) -> HANDLE;
+    fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
+    fn SetInformationJobObject(j: HANDLE, class: i32, info: *const c_void, len: u32) -> i32;
+    fn QueryInformationJobObject(j: HANDLE, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    fn AssignProcessToJobObject(j: HANDLE, p: HANDLE) -> i32;
+    fn TerminateProcess(p: HANDLE, code: u32) -> i32;
+    fn GetCurrentProcessId() -> u32;
+}
+
+const QUERY_LIMITED: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const JOB_QUERY: u32 = 0x0004;
+const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+const STILL_ACTIVE: u32 = 259;
+const WAIT_OBJECT_0: u32 = 0;
+const WAIT_ABANDONED: u32 = 0x80;
+const INFINITE: u32 = u32::MAX;
+const CREATE_SUSPENDED: u32 = 0x4;
+const EXTENDED_LIMIT_CLASS: i32 = 9;
+const PROCESS_ID_LIST_CLASS: i32 = 3;
+const LIMIT_JOB_MEMORY: u32 = 0x200;
+const LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const MB: u64 = 1024 * 1024;
+
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+/// An owned handle, closed once.
+struct Owned(HANDLE);
+impl Owned {
+    fn new(h: HANDLE) -> Option<Owned> {
+        (!h.is_null() && h != INVALID).then_some(Owned(h))
+    }
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: a handle this module opened and owns, closed exactly once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub fn default_settings_path() -> PathBuf {
+    program_data().join("machine.conf")
+}
+
+pub fn default_ledger_dir() -> PathBuf {
+    program_data().join("ledger")
+}
+
+fn program_data() -> PathBuf {
+    // Read from the system, never written here (every Windows sets ProgramData; ALLUSERSPROFILE is its old
+    // name; a process started with an empty environment falls back to the temp folder, still shared).
+    let base = std::env::var_os("ProgramData").or_else(|| std::env::var_os("ALLUSERSPROFILE")).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("admit")
+}
+
+pub fn make_ledger_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+pub fn memory_left_mb() -> Option<u64> {
+    let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page_file: 0, avail_page_file: 0, total_virtual: 0, avail_virtual: 0, avail_extended: 0 };
+    // SAFETY: `m` is a local of the documented size, `length` set as required.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    // Commit left is the wall with no page file (Windows refuses every allocation past it); RAM available
+    // is the wall with one (past it, the machine pages instead of freezing, still slow): the lower decides.
+    Some(m.avail_page_file.min(m.avail_phys) / MB)
+}
+
+/// Private commit (MB) of every process whose executable is `name` (case-insensitive, with or without
+/// `.exe`); `None` per process = present but unreadable (its whole cap is then reserved).
+pub fn processes_named(name: &str) -> Vec<Option<u64>> {
+    let want = name.trim_end_matches(".exe").to_ascii_lowercase();
+    let mut out = Vec::new();
+    each_process(|pid, exe| {
+        if exe.trim_end_matches(".exe").to_ascii_lowercase() == want {
+            out.push(process_private_mb(pid));
+        }
+    });
+    out
+}
+
+fn each_process(mut f: impl FnMut(u32, &str)) {
+    // SAFETY: snapshot handle owned below; entries are locals of the documented size.
+    let Some(snap) = Owned::new(unsafe { CreateToolhelp32Snapshot(2, 0) }) else { return };
+    let mut e = ProcessEntry32W { size: std::mem::size_of::<ProcessEntry32W>() as u32, usage: 0, pid: 0, heap: 0, module: 0, threads: 0, parent: 0, pri: 0, flags: 0, exe: [0; 260] };
+    // SAFETY: as above.
+    let mut ok = unsafe { Process32FirstW(snap.0, &mut e) } != 0;
+    while ok {
+        let n = e.exe.iter().position(|c| *c == 0).unwrap_or(e.exe.len());
+        f(e.pid, &String::from_utf16_lossy(&e.exe[..n]));
+        // SAFETY: as above.
+        ok = unsafe { Process32NextW(snap.0, &mut e) } != 0;
+    }
+}
+
+fn process_private_mb(pid: u32) -> Option<u64> {
+    // SAFETY: handle owned; counters a local of the size given.
+    let h = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) })?;
+    let mut c = MemoryCounters { cb: std::mem::size_of::<MemoryCounters>() as u32, ..Default::default() };
+    // SAFETY: as above.
+    (unsafe { K32GetProcessMemoryInfo(h.0, &mut c, c.cb) } != 0).then(|| c.private as u64 / MB)
+}
+
+/// Creation time (100 ns since 1601) of a live process: with the pid, its identity.
+pub fn start_time(pid: u32) -> Option<u64> {
+    // SAFETY: handle owned; the four times are locals.
+    let h = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) })?;
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    (unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) } != 0).then_some(c)
+}
+
+pub fn alive(pid: u32, start: u64) -> bool {
+    // SAFETY: handle owned; the exit code is a local.
+    let Some(h) = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) }) else { return false };
+    let mut code = 0u32;
+    let running = unsafe { GetExitCodeProcess(h.0, &mut code) } != 0 && code == STILL_ACTIVE;
+    running && start_time(pid) == Some(start)
+}
+
+/// What a ledger job holds: the private commit of every process in its job object (`key` = its name).
+pub fn job_used_mb(_pid: u32, key: Option<&str>) -> Option<u64> {
+    let name = wide(OsStr::new(key?));
+    // SAFETY: handle owned; the id list is a local buffer of the size given.
+    let job = Owned::new(unsafe { OpenJobObjectW(JOB_QUERY, 0, name.as_ptr()) })?;
+    let mut buf = vec![0usize; 2 + 1024];
+    let mut ret = 0u32;
+    let ok = unsafe { QueryInformationJobObject(job.0, PROCESS_ID_LIST_CLASS, buf.as_mut_ptr().cast(), (buf.len() * std::mem::size_of::<usize>()) as u32, &mut ret) } != 0;
+    if !ok {
+        return None;
+    }
+    // Layout: two u32 counts (one usize on 64-bit), then the ids as usize.
+    let listed = (buf[0] >> 32) as usize;
+    let mut total = 0u64;
+    for id in buf.iter().skip(1).take(listed.min(1024)) {
+        total += process_private_mb(*id as u32)?;
+    }
+    Some(total)
+}
+
+/// The machine lock: a Global named mutex derived from the ledger folder (two ledgers never share it).
+pub struct MachineLock(Owned);
+
+impl MachineLock {
+    pub fn take(dir: &Path) -> Result<MachineLock, String> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in dir.to_string_lossy().to_lowercase().bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let name = wide(OsStr::new(&format!("Global\\admit-{h:016x}")));
+        // SAFETY: handle owned; name NUL-terminated.
+        let m = Owned::new(unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) }).ok_or_else(|| io::Error::last_os_error().to_string())?;
+        // SAFETY: a live mutex handle. An abandoned mutex (holder died) is ours, its decision never happened.
+        match unsafe { WaitForSingleObject(m.0, INFINITE) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(MachineLock(m)),
+            _ => Err(io::Error::last_os_error().to_string()),
+        }
+    }
+}
+
+impl Drop for MachineLock {
+    fn drop(&mut self) {
+        // SAFETY: we own the mutex (taken in `take`).
+        unsafe { ReleaseMutex((self.0).0) };
+    }
+}
+
+/// The job object holding a running job; closing it ends the tree (KILL_ON_JOB_CLOSE).
+pub struct Kernel(#[allow(dead_code)] Owned);
+
+pub struct Plan;
+
+pub fn command(_req: &crate::Request, program: &OsStr) -> (Command, Plan) {
+    (Command::new(program), Plan)
+}
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+pub fn spawn(mut cmd: Command, _plan: Plan, req: &crate::Request) -> Result<(Child, Kernel, String, bool), String> {
+    // SAFETY: plain value.
+    let me = unsafe { GetCurrentProcessId() };
+    let key = format!("Global\\admit-job-{me}-{}", COUNTER.fetch_add(1, Ordering::Relaxed));
+    let wkey = wide(OsStr::new(&key));
+    // SAFETY: handle owned; name NUL-terminated.
+    let job = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wkey.as_ptr()) }).ok_or_else(|| format!("job object: {}", io::Error::last_os_error()))?;
+    let mut lim = ExtendedLimit::default();
+    lim.basic.flags = LIMIT_JOB_MEMORY | LIMIT_KILL_ON_JOB_CLOSE;
+    lim.job_memory = (req.max_mb.saturating_mul(MB)).min(usize::MAX as u64) as usize;
+    // SAFETY: `lim` is a local of the documented size for class 9.
+    if unsafe { SetInformationJobObject(job.0, EXTENDED_LIMIT_CLASS, (&lim as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
+        return Err(format!("job memory limit: {}", io::Error::last_os_error()));
+    }
+    cmd.creation_flags(req.windows_creation_flags | CREATE_SUSPENDED);
+    let mut child = cmd.spawn().map_err(|e| format!("start: {e}"))?;
+    let ph = child.as_raw_handle() as HANDLE;
+    // SAFETY: the child's own handle, alive while `child` is.
+    if unsafe { AssignProcessToJobObject(job.0, ph) } == 0 {
+        let e = io::Error::last_os_error();
+        // SAFETY: as above; a child we cannot cap never runs.
+        unsafe { TerminateProcess(ph, 1) };
+        let _ = child.wait();
+        return Err(format!("job assignment: {e}"));
+    }
+    resume_threads(child.id());
+    Ok((child, Kernel(job), key, true))
+}
+
+/// Resumes every thread of `pid` (a suspended child has one).
+fn resume_threads(pid: u32) {
+    // SAFETY: snapshot and thread handles owned; entries are locals of the documented size.
+    let Some(snap) = Owned::new(unsafe { CreateToolhelp32Snapshot(4, 0) }) else { return };
+    let mut e = ThreadEntry32 { size: std::mem::size_of::<ThreadEntry32>() as u32, usage: 0, tid: 0, owner: 0, base_pri: 0, delta_pri: 0, flags: 0 };
+    let mut ok = unsafe { Thread32First(snap.0, &mut e) } != 0;
+    while ok {
+        if e.owner == pid
+            && let Some(t) = Owned::new(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, e.tid) })
+        {
+            unsafe { ResumeThread(t.0) };
+        }
+        ok = unsafe { Thread32Next(snap.0, &mut e) } != 0;
+    }
+}
+
+/// Blocks until one of `pids` exits (the kernel signals the process handle). At most 64 at once (the
+/// documented limit): the first 64 are enough to learn that room came back.
+pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
+    let hs: Vec<Owned> = pids.iter().take(64).filter_map(|p| Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) })).collect();
+    if hs.is_empty() {
+        return Ok(());
+    }
+    let raw: Vec<HANDLE> = hs.iter().map(|h| h.0).collect();
+    // SAFETY: live handles, count given.
+    let r = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, INFINITE) };
+    if r < raw.len() as u32 { Ok(()) } else { Err(io::Error::last_os_error().to_string()) }
+}

@@ -1,0 +1,15 @@
+# admit: ONE memory door, compiled INTO every program that starts heavy work (a library, never a daemon).
+# WARNING: ZERO external crates (std only): it lives inside other programs, it must cost them nothing.
+# Pure decisions (admit-decide) never depend on I/O; all OS knowledge lives in admit.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/zenonlab/admit"
+
+[workspace.dependencies]
+admit-decide = { path = "crates/admit-decide", version = "0.1.0" }

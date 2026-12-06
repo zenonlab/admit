@@ -1,0 +1,230 @@
+//! admit: ONE memory door, compiled INTO every program that starts heavy work. Never a daemon, never a
+//! process of its own: a function call that costs a few milliseconds when a job starts, then nothing.
+//!
+//! `admit::run` starts a job only if the ADDITION holds (see `admit_decide`): memory left covers what every
+//! running job and every reserved process may still take, plus this job's ceiling, plus the human's floor.
+//! The job then runs under a KERNEL hard limit of its ceiling (Windows: a job object; Linux: a systemd
+//! scope's cgroup `MemoryMax`), so the addition stays true whatever it does: over its ceiling the kernel
+//! stops IT, never the machine.
+//!
+//! Programs share the count through a ledger (one small file per running job) and one machine lock held
+//! for the decision only (milliseconds). A dead job's file is dropped by the next reader: nothing to clean.
+//!
+//! ⚠️ NEVER a watcher thread, NEVER a poll loop: waiting for room blocks on the kernel's "process exited"
+//! event of the jobs that hold it.
+//! ⚠️ macOS has no per-job hard memory limit a user process can set: the addition holds there, the ceiling is
+//! declared (`Job::ceiling_enforced` = false), never pretended.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+
+pub use admit_decide::{Held, Refusal, Settings};
+
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+use win as os;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as os;
+
+/// Why a job did not start.
+#[derive(Debug)]
+pub enum Error {
+    /// The machine file is malformed (its path and the line).
+    Settings(String),
+    /// The addition does not hold, and nothing running could free room by ending (or `wait` was false).
+    Refused(Refusal),
+    /// The OS refused something (lock, ledger, spawn, job object), named.
+    Os(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Settings(e) => write!(f, "admit: machine file: {e}"),
+            Error::Refused(r) => write!(f, "admit: REFUSED: {r}"),
+            Error::Os(e) => write!(f, "admit: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What the caller asks for.
+#[derive(Clone, Debug)]
+pub struct Request<'a> {
+    /// Shown in refusals and in the ledger (e.g. "forge coquille").
+    pub name: &'a str,
+    /// The job's ceiling (MB): reserved whole at start, enforced by the kernel.
+    pub max_mb: u64,
+    /// `true`: when refused while other jobs run, block until one of them ends, then decide again.
+    pub wait: bool,
+    /// Windows only: creation flags the caller wants (e.g. BELOW_NORMAL_PRIORITY_CLASS); admit adds
+    /// CREATE_SUSPENDED itself (the job is placed under its ceiling before its first instruction).
+    pub windows_creation_flags: u32,
+}
+
+/// A running job. Keep it while the child runs: dropping it ends the job's whole process tree on Windows
+/// (KILL_ON_JOB_CLOSE, so a dead caller never leaves an orphan) and removes its ledger entry everywhere.
+pub struct Job {
+    child: Child,
+    entry: PathBuf,
+    ceiling: bool,
+    #[allow(dead_code)]
+    kernel: os::Kernel,
+}
+
+impl Job {
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+    /// `true` when the kernel enforces the ceiling (Windows, Linux with systemd); `false` on macOS or a Linux
+    /// without systemd: the addition still held at start.
+    pub fn ceiling_enforced(&self) -> bool {
+        self.ceiling
+    }
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.entry);
+    }
+}
+
+/// The machine file's path: `ADMIT_MACHINE_CONF`, else Windows `%ProgramData%\admit\machine.conf`,
+/// Unix `/etc/admit.conf`.
+pub fn settings_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("ADMIT_MACHINE_CONF") {
+        return PathBuf::from(p);
+    }
+    os::default_settings_path()
+}
+
+/// The machine file read; absent = the defaults (floor 3 GB, no reserve).
+pub fn settings() -> Result<Settings, Error> {
+    let p = settings_path();
+    match fs::read_to_string(&p) {
+        Ok(t) => admit_decide::parse_settings(&t).map_err(|e| Error::Settings(format!("{}: {e}", p.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(Error::Settings(format!("{}: {e}", p.display()))),
+    }
+}
+
+/// The ledger folder: `ADMIT_LEDGER`, else Windows `%ProgramData%\admit\ledger`, Linux `/dev/shm/admit`
+/// (memory, shared by every user), macOS `/tmp/admit`.
+pub fn ledger_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("ADMIT_LEDGER") {
+        return PathBuf::from(p);
+    }
+    os::default_ledger_dir()
+}
+
+/// Memory the machine can still give, MB (Windows: min(commit left, RAM available); Linux: MemAvailable,
+/// and commit left under strict overcommit; macOS: the kernel's available share). `None` = unreadable.
+pub fn memory_left_mb() -> Option<u64> {
+    os::memory_left_mb()
+}
+
+/// Everything that may still grow right now: running jobs of the ledger and reserved processes present.
+pub fn holders(settings: &Settings) -> Vec<Held> {
+    let dir = ledger_dir();
+    let mut held = Vec::new();
+    for (path, pid, entry) in live_entries(&dir) {
+        let _ = path;
+        held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb, used_mb: os::job_used_mb(pid, entry.key.as_deref()) });
+    }
+    for (name, cap) in &settings.reserves {
+        let used = os::processes_named(name);
+        if used.is_empty() {
+            continue;
+        }
+        // Several processes of the same name share ONE cap (a VM's helpers): their use adds up.
+        let total: Option<u64> = used.iter().try_fold(0u64, |a, u| u.map(|v| a + v));
+        held.push(Held { name: name.clone(), max_mb: *cap, used_mb: total });
+    }
+    held
+}
+
+/// Would a job of `max_mb` start now? (No lock taken: an answer for a human, never a promise.)
+pub fn check(max_mb: u64) -> Result<(), Error> {
+    let s = settings()?;
+    admit_decide::admit(memory_left_mb(), &holders(&s), s.floor_mb, max_mb).map_err(Error::Refused)
+}
+
+/// Starts `program` (configured by `configure`: arguments, environment, folder, stdio) only if the addition
+/// holds, under a kernel hard limit of `req.max_mb`.
+/// ⚠️ `configure` MUST NOT set Windows creation flags (use `req.windows_creation_flags`): admit needs
+/// CREATE_SUSPENDED to place the child in its job before it runs.
+pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mut Command)) -> Result<Job, Error> {
+    let settings = settings()?;
+    let dir = ledger_dir();
+    os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
+    let mut configure = Some(configure);
+    loop {
+        let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
+        let held = holders(&settings);
+        match admit_decide::admit(memory_left_mb(), &held, settings.floor_mb, req.max_mb) {
+            Ok(()) => {
+                let (mut cmd, plan) = os::command(req, program.as_ref());
+                (configure.take().expect("configure used once"))(&mut cmd);
+                let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
+                let start = os::start_time(child.id()).unwrap_or(0);
+                let entry = dir.join(format!("{}-{start}", child.id()));
+                let line = admit_decide::ledger_line(req.max_mb, &key, req.name);
+                // Written BEFORE the lock is released: no other door can decide without counting this job.
+                if let Err(e) = write_entry(&entry, &line) {
+                    drop(kernel);
+                    return Err(Error::Os(format!("ledger entry {}: {e}", entry.display())));
+                }
+                drop(lock);
+                return Ok(Job { child, entry, ceiling, kernel });
+            }
+            Err(refusal) => {
+                let waitable: Vec<u32> = live_entries(&dir).into_iter().map(|(_, pid, _)| pid).collect();
+                drop(lock);
+                if !req.wait || waitable.is_empty() {
+                    return Err(Error::Refused(refusal));
+                }
+                os::wait_any_exit(&waitable).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
+            }
+        }
+    }
+}
+
+fn write_entry(path: &Path, line: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, line)?;
+    fs::rename(&tmp, path)
+}
+
+/// Ledger entries whose process still lives (same pid AND same start); dead or torn ones are removed.
+fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else { continue };
+        let Some((pid, start)) = admit_decide::parse_ledger_name(file) else { continue };
+        let entry = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_ledger_line(&t));
+        match entry {
+            Some(entry) if os::alive(pid, start) => out.push((path, pid, entry)),
+            _ => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    out.sort_by_key(|(_, pid, _)| *pid);
+    out
+}

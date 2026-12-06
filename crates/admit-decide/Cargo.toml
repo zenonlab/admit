@@ -1,0 +1,9 @@
+[package]
+name = "admit-decide"
+description = "admit's pure decisions: the memory addition, the machine file, the ledger lines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false

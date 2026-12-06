@@ -1,0 +1,264 @@
+//! Unix: memory left (/proc/meminfo on Linux, sysctl on macOS), processes by name (/proc on Linux), the hard
+//! ceiling (Linux: `systemd-run --scope -p MemoryMax=`, which EXECS the command in place: no process of its
+//! own stays), the machine lock (flock on the ledger folder), waiting (Linux pidfd + poll, macOS kqueue).
+//! Signatures from the Linux and Apple manual pages; every call writes only into locals of the size given.
+#![allow(unsafe_code)]
+
+use std::ffi::{OsStr, c_int, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+unsafe extern "C" {
+    fn flock(fd: c_int, op: c_int) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn geteuid() -> u32;
+    fn getpid() -> c_int;
+}
+const LOCK_EX: c_int = 2;
+const MB_KB: u64 = 1024;
+
+pub fn default_settings_path() -> PathBuf {
+    PathBuf::from("/etc/admit.conf")
+}
+
+pub fn default_ledger_dir() -> PathBuf {
+    if cfg!(target_os = "linux") { PathBuf::from("/dev/shm/admit") } else { PathBuf::from("/tmp/admit") }
+}
+
+/// The ledger folder, writable by every user (sticky: nobody removes another's file except as a reader of a
+/// dead entry, which the sticky bit allows only to the owner; a dead foreign entry is then skipped).
+pub fn make_ledger_dir(dir: &Path) -> io::Result<()> {
+    if !dir.is_dir() {
+        fs::create_dir_all(dir)?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o1777));
+    }
+    Ok(())
+}
+
+pub fn memory_left_mb() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::available_mb()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let t = fs::read_to_string("/proc/meminfo").ok()?;
+        let kb = |k: &str| t.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok());
+        let avail = kb("MemAvailable:")? / MB_KB;
+        // Strict overcommit (mode 2): the commit limit is a wall too, the lower decides.
+        let strict = fs::read_to_string("/proc/sys/vm/overcommit_memory").map(|m| m.trim() == "2").unwrap_or(false);
+        match (strict, kb("CommitLimit:"), kb("Committed_AS:")) {
+            (true, Some(l), Some(c)) => Some(avail.min(l.saturating_sub(c) / MB_KB)),
+            _ => Some(avail),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
+    }
+    fn read<T: Default + Copy>(name: &std::ffi::CStr) -> Option<T> {
+        let mut v = T::default();
+        let mut len = std::mem::size_of::<T>();
+        // SAFETY: `v` is a local of `len` bytes; the kernel writes at most `len` bytes and sets `len`.
+        let ok = unsafe { sysctlbyname(name.as_ptr(), (&mut v as *mut T).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+        (ok && len == std::mem::size_of::<T>()).then_some(v)
+    }
+    /// Physical memory times the share the kernel counts available (`kern.memorystatus_level`, 0-100, the
+    /// figure macOS's own `memory_pressure` reports: free + reclaimable).
+    pub fn available_mb() -> Option<u64> {
+        let total: u64 = read(c"hw.memsize")?;
+        let level: c_int = read(c"kern.memorystatus_level")?;
+        (0..=100).contains(&level).then(|| total / (1024 * 1024) * level as u64 / 100)
+    }
+}
+
+/// Resident MB of every process named `name` (Linux `/proc/<pid>/comm`). macOS: a present process cannot
+/// be found by name without private interfaces: a reserve there counts whole (one `None`).
+pub fn processes_named(name: &str) -> Vec<Option<u64>> {
+    if cfg!(target_os = "macos") {
+        return vec![None];
+    }
+    let Ok(rd) = fs::read_dir("/proc") else { return vec![None] };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let f = e.file_name();
+        let Some(pid) = f.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() == name).unwrap_or(false) {
+            out.push(status_kb(pid, "VmRSS:").map(|k| k / MB_KB));
+        }
+    }
+    out
+}
+
+fn status_kb(pid: u32, key: &str) -> Option<u64> {
+    let t = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    t.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Start of a process (clock ticks since boot, `/proc/<pid>/stat` field 22): with the pid, its identity.
+/// macOS: 0 (the pid alone; a reused pid only keeps a reservation longer, never shorter).
+pub fn start_time(pid: u32) -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        return Some(0);
+    }
+    let t = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces and parentheses: fields count from the LAST ')'.
+    t[t.rfind(')')? + 2..].split_whitespace().nth(19)?.parse().ok()
+}
+
+pub fn alive(pid: u32, start: u64) -> bool {
+    // SAFETY: signal 0 only checks existence and permission.
+    let exists = unsafe { kill(pid as c_int, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(1);
+    exists && start_time(pid) == Some(start)
+}
+
+/// What a ledger job holds: its cgroup's `memory.current` when it runs in an admit scope; otherwise unknown
+/// (its whole ceiling counted).
+pub fn job_used_mb(pid: u32, _key: Option<&str>) -> Option<u64> {
+    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    // Only OUR scope: right after start the child may still sit in its parent's cgroup, whose use is not its.
+    if !path.rsplit('/').next()?.starts_with("admit-") {
+        return None;
+    }
+    let cur: u64 = fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current")).ok()?.trim().parse().ok()?;
+    Some(cur / (1024 * 1024))
+}
+
+/// The machine lock: flock on `<ledger>/.lock` (released by the kernel when the holder dies).
+pub struct MachineLock(#[allow(dead_code)] File);
+
+impl MachineLock {
+    pub fn take(dir: &Path) -> Result<MachineLock, String> {
+        let p = dir.join(".lock");
+        let f = OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o666));
+        // SAFETY: a live descriptor we own.
+        if unsafe { flock(f.as_raw_fd(), LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        Ok(MachineLock(f))
+    }
+}
+
+/// Nothing to hold on Unix: the scope lives with its processes and systemd collects it.
+pub struct Kernel;
+
+/// How the command is wrapped: the systemd unit name when a hard ceiling is placed.
+pub struct Plan(Option<String>);
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// systemd is the init and `systemd-run` is on PATH: the scope can be made (system manager as root, the
+/// user's manager otherwise).
+fn systemd_run() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return None;
+    }
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("systemd-run")).find(|f| f.is_file()))
+}
+
+pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
+    // SAFETY: plain values.
+    let (root, me) = unsafe { (geteuid() == 0, getpid()) };
+    let user_ok = root || std::env::var_os("XDG_RUNTIME_DIR").is_some();
+    match systemd_run().filter(|_| user_ok) {
+        Some(sr) => {
+            let unit = format!("admit-{me}-{}", COUNTER.fetch_add(1, Ordering::Relaxed));
+            let mut c = Command::new(sr);
+            if !root {
+                c.arg("--user");
+            }
+            c.args(["--scope", "--quiet", "--collect"]).arg(format!("--unit={unit}"));
+            c.arg(format!("--property=MemoryMax={}M", req.max_mb)).arg("--property=MemorySwapMax=0");
+            c.arg("--").arg(program);
+            (c, Plan(Some(unit)))
+        }
+        None => (Command::new(program), Plan(None)),
+    }
+}
+
+pub fn spawn(mut cmd: Command, plan: Plan, _req: &crate::Request) -> Result<(Child, Kernel, String, bool), String> {
+    let child = cmd.spawn().map_err(|e| format!("start: {e}"))?;
+    let ceiling = plan.0.is_some();
+    Ok((child, Kernel, plan.0.unwrap_or_default(), ceiling))
+}
+
+/// Blocks until one of `pids` exits: Linux pidfd_open + poll (the kernel wakes us), macOS kqueue NOTE_EXIT.
+pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct PollFd {
+            fd: c_int,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn syscall(n: i64, ...) -> i64;
+            fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+        const PIDFD_OPEN: i64 = 434;
+        // SAFETY: pidfd_open takes (pid, flags) and returns a descriptor we close below.
+        let mut fds: Vec<PollFd> = pids.iter().filter_map(|p| {
+            let fd = unsafe { syscall(PIDFD_OPEN, *p as c_int, 0 as c_int) };
+            (fd >= 0).then_some(PollFd { fd: fd as c_int, events: 1, revents: 0 })
+        }).collect();
+        if fds.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: a local array of `len` entries.
+        let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, -1) };
+        let err = io::Error::last_os_error();
+        for f in &fds {
+            unsafe { close(f.fd) };
+        }
+        if r < 0 { Err(err.to_string()) } else { Ok(()) }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[repr(C)]
+        struct KEvent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut c_void,
+        }
+        unsafe extern "C" {
+            fn kqueue() -> c_int;
+            fn kevent(kq: c_int, changes: *const KEvent, nchanges: c_int, events: *mut KEvent, nevents: c_int, timeout: *const c_void) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+        const EVFILT_PROC: i16 = -5;
+        const EV_ADD: u16 = 1;
+        const NOTE_EXIT: u32 = 0x8000_0000;
+        // SAFETY: kqueue descriptor closed below; change and event lists are locals of the counts given.
+        let kq = unsafe { kqueue() };
+        if kq < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let ch: Vec<KEvent> = pids.iter().map(|p| KEvent { ident: *p as usize, filter: EVFILT_PROC, flags: EV_ADD, fflags: NOTE_EXIT, data: 0, udata: std::ptr::null_mut() }).collect();
+        let mut out = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
+        let r = unsafe { kevent(kq, ch.as_ptr(), ch.len() as c_int, &mut out, 1, std::ptr::null()) };
+        let err = io::Error::last_os_error();
+        unsafe { close(kq) };
+        if r < 0 { Err(err.to_string()) } else { Ok(()) }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pids;
+        Err("waiting for room is not supported on this OS".into())
+    }
+}
