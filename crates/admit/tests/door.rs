@@ -13,6 +13,12 @@ fn eater() {
     match std::env::var(ROLE).as_deref() {
         Ok(r) if r.starts_with("eat:") => {
             let mb: usize = r[4..].parse().unwrap();
+            // Every job learns the ceiling it was given (and, on Windows, WSL would see it too).
+            let ceiling: u64 = std::env::var(admit::CEILING_VAR).expect("ceiling told").parse().unwrap();
+            assert!(ceiling >= 64, "{ceiling}");
+            if cfg!(windows) {
+                assert!(std::env::var("WSLENV").unwrap_or_default().split(':').any(|e| e == admit::CEILING_VAR), "not handed to WSL");
+            }
             let mut v: Vec<u8> = Vec::new();
             if v.try_reserve_exact(mb << 20).is_err() {
                 std::process::exit(3);

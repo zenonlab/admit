@@ -225,6 +225,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
             Ok(()) => {
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);
+                tell_ceiling(&mut cmd, req.max_mb);
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
@@ -246,6 +247,25 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
                 os::wait_any_exit(&waitable).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
             }
+        }
+    }
+}
+
+/// The variable a job reads to learn the ceiling it was given (MB): a job that runs its work somewhere the
+/// kernel ceiling does not reach (a VM, WSL, a container) applies the SAME number there.
+pub const CEILING_VAR: &str = "ADMIT_CEILING_MB";
+
+/// Gives the child its ceiling in `ADMIT_CEILING_MB`. Windows: the name is also added to WSLENV, the list WSL
+/// carries from Windows to Linux processes (Microsoft, "Share environment variables between Windows and
+/// WSL"), so a WSL child sees it too; WSLENV set by `configure` is extended, never replaced.
+fn tell_ceiling(cmd: &mut Command, ceiling_mb: u64) {
+    cmd.env(CEILING_VAR, ceiling_mb.to_string());
+    if cfg!(windows) {
+        let set = cmd.get_envs().find(|(k, _)| *k == "WSLENV").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        let cur = set.or_else(|| std::env::var("WSLENV").ok()).unwrap_or_default();
+        if !cur.split(':').any(|e| e.split('/').next() == Some(CEILING_VAR)) {
+            let joined = if cur.is_empty() { CEILING_VAR.to_string() } else { format!("{cur}:{CEILING_VAR}") };
+            cmd.env("WSLENV", joined);
         }
     }
 }

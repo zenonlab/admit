@@ -31,6 +31,9 @@ refused commit, readable after the exit; Linux: `memory.events`, readable while 
 give it more next time; `job.into_parts()` splits the `Child` from the `Hold` (ledger entry and ceiling) to
 wait on one thread and watch on another.
 
+The child reads its ceiling in `ADMIT_CEILING_MB` (Windows also lists it in `WSLENV`): a job that runs its
+work where the kernel ceiling does not reach (WSL, a VM) applies the same number there.
+
 Programs share the count through a ledger (one small file per running job, removed by the next reader
 once its process is gone) and one machine lock held only while deciding (milliseconds).
 
