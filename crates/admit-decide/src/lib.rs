@@ -72,6 +72,16 @@ pub fn admit(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64) -
     }
 }
 
+/// The ceiling a job asking "between `min_mb` and `max_mb`" gets: all the room up to `max_mb` (room = memory
+/// left − what the others may still take − the floor), or `min_mb` when less than that fits (then `admit`
+/// refuses it by name). Decided under the machine lock with the same reading as `admit`: a job sized from a
+/// reading taken a few ms earlier would be refused at the boundary.
+pub fn fit(left_mb: Option<u64>, held: &[Held], floor_mb: u64, min_mb: u64, max_mb: u64) -> u64 {
+    let held_mb: u64 = held.iter().map(Held::may_grow_mb).fold(0, u64::saturating_add);
+    let room = left_mb.map_or(0, |l| l.saturating_sub(held_mb).saturating_sub(floor_mb));
+    if room >= min_mb { room.min(max_mb).max(min_mb) } else { min_mb }
+}
+
 /// The machine file: what THIS machine keeps for the human and which processes may grow outside any job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -147,6 +157,24 @@ pub fn parse_ledger_line(text: &str) -> Option<Entry> {
 pub fn parse_ledger_name(file: &str) -> Option<(u32, u64)> {
     let (p, s) = file.split_once('-')?;
     Some((p.parse().ok()?, s.parse().ok()?))
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn fit_takes_the_room_between_min_and_max() {
+        let h = [Held { name: "a".into(), max_mb: 3_000, used_mb: Some(1_000) }];
+        // left 10 000 − 2 000 may grow − 3 072 floor = 4 928 of room.
+        assert_eq!(fit(Some(10_000), &h, 3_072, 1_024, 8_000), 4_928);
+        assert_eq!(fit(Some(10_000), &h, 3_072, 1_024, 2_000), 2_000);
+        assert_eq!(fit(Some(10_000), &h, 3_072, 4_928, 9_000), 4_928);
+        // Less than the minimum fits: the minimum is asked, and admit refuses it.
+        assert_eq!(fit(Some(10_000), &h, 3_072, 4_929, 9_000), 4_929);
+        assert!(admit(Some(10_000), &h, 3_072, fit(Some(10_000), &h, 3_072, 4_929, 9_000)).is_err());
+        assert_eq!(fit(None, &h, 3_072, 1_024, 8_000), 1_024);
+    }
 }
 
 #[cfg(test)]

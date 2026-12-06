@@ -63,6 +63,9 @@ pub struct Request<'a> {
     pub name: &'a str,
     /// The job's ceiling (MB): reserved whole at start, enforced by the kernel.
     pub max_mb: u64,
+    /// `Some(min)`: the job takes whatever fits between `min` and `max_mb` (decided under the machine lock,
+    /// `Hold::max_mb` says what it got); `None`: exactly `max_mb`.
+    pub min_mb: Option<u64>,
     /// `true`: when refused while other jobs run, block until one of them ends, then decide again.
     pub wait: bool,
     /// Windows only: creation flags the caller wants (e.g. BELOW_NORMAL_PRIORITY_CLASS); admit adds
@@ -214,7 +217,11 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     loop {
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
         let held = holders(&settings);
-        match admit_decide::admit(memory_left_mb(), &held, settings.floor_mb, req.max_mb) {
+        let left = memory_left_mb();
+        let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(left, &held, settings.floor_mb, min, req.max_mb));
+        let sized = Request { max_mb: want, ..req.clone() };
+        let req = &sized;
+        match admit_decide::admit(left, &held, settings.floor_mb, req.max_mb) {
             Ok(()) => {
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);

@@ -36,7 +36,7 @@ fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
 }
 
 fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
-    admit::Request { name, max_mb, wait, windows_creation_flags: 0 }
+    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0 }
 }
 
 #[test]
@@ -99,7 +99,9 @@ fn door() {
     } else {
         eprintln!("admit: no kernel ceiling on this machine (declared): over-ceiling job ended {over_ok}");
     }
-    let mut under = admit::run(&req("under", 1_200, false), &me, child("eat:400")).expect("admitted");
+    // "Whatever fits" between 500 MB and 1 200 MB: on any test machine that is the whole 1 200 (room is GBs).
+    let mut under = admit::run(&admit::Request { min_mb: Some(500), ..req("under", 1_200, false) }, &me, child("eat:400")).expect("admitted");
+    assert_eq!(under.hold().max_mb(), 1_200, "fit gave less than the room allows");
     assert!(under.wait().unwrap().success(), "a job under its ceiling failed");
     // 5. The peak, as the kernel counts it: Windows keeps it after the exit (Linux only while the job runs),
     //    the REFUSED try included (measured 06/12/2026: eat 300 under 64 => peak 301): peak > ceiling = it hit it.

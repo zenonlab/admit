@@ -7,7 +7,7 @@ memory cannot prevent it: a build commits gigabytes between two looks. An additi
 calls `admit::run` instead of `Command::spawn`:
 
 ```rust
-let req = admit::Request { name: "build", max_mb: 4096, wait: true, windows_creation_flags: 0 };
+let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0 };
 let mut job = admit::run(&req, "cargo", |c| { c.args(["build", "--release"]); })?;
 let status = job.wait()?;
 ```
@@ -25,7 +25,8 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 | Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + `poll` |
 | macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` |
 
-`job.hold().hit_ceiling()` says whether the job reached its ceiling (Windows: the kernel's peak counts the
+`min_mb: Some(n)` asks for whatever fits between `n` and `max_mb`, decided under the lock (`job.hold().max_mb()`
+says what it got). `job.hold().hit_ceiling()` says whether the job reached its ceiling (Windows: the kernel's peak counts the
 refused commit, readable after the exit; Linux: `memory.events`, readable while it runs), so a caller can
 give it more next time; `job.into_parts()` splits the `Child` from the `Hold` (ledger entry and ceiling) to
 wait on one thread and watch on another.
