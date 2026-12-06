@@ -287,7 +287,24 @@ impl Drop for MachineLock {
 }
 
 /// The job object holding a running job; closing it ends the tree (KILL_ON_JOB_CLOSE).
-pub struct Kernel(#[allow(dead_code)] Owned);
+pub struct Kernel(Owned);
+
+impl Kernel {
+    /// PeakJobMemoryUsed of the job (MB): the most its processes ever committed at once, kept by the kernel
+    /// for the job's whole life, read after the exit too.
+    pub fn peak_mb(&self, _pid: u32) -> Option<u64> {
+        let mut info = ExtendedLimit::default();
+        // SAFETY: our open job handle; `info` is a local of the exact size passed.
+        let ok = unsafe { QueryInformationJobObject((self.0).0, EXTENDED_LIMIT_CLASS, (&mut info as *mut ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32, std::ptr::null_mut()) };
+        (ok != 0).then(|| info.peak_job_memory as u64 / (1024 * 1024))
+    }
+
+    /// Did the job hit its ceiling? The kernel's peak counts the REFUSED commit too (measured 06/12/2026: a
+    /// child trying 300 MB under a 64 MB job => PeakJobMemoryUsed 301 MB), so peak > ceiling = a try refused.
+    pub fn hit(&self, pid: u32, max_mb: u64) -> Option<bool> {
+        self.peak_mb(pid).map(|p| p > max_mb)
+    }
+}
 
 pub struct Plan;
 

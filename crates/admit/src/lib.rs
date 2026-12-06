@@ -74,10 +74,48 @@ pub struct Request<'a> {
 /// (KILL_ON_JOB_CLOSE, so a dead caller never leaves an orphan) and removes its ledger entry everywhere.
 pub struct Job {
     child: Child,
+    hold: Hold,
+}
+
+/// What a job holds besides its child: its ledger entry and its kernel ceiling. Dropping it removes the entry
+/// and (Windows) closes the job, ending what is left of the tree. Kept apart from the `Child` so a caller can
+/// wait for the child on one thread and watch the hold on another (`Job::into_parts`).
+pub struct Hold {
     entry: PathBuf,
     ceiling: bool,
-    #[allow(dead_code)]
+    max_mb: u64,
+    pid: u32,
     kernel: os::Kernel,
+}
+
+impl Hold {
+    /// `true` when the kernel enforces the ceiling (Windows, Linux with systemd); `false` on macOS or a Linux
+    /// without systemd: the addition still held at start.
+    pub fn ceiling_enforced(&self) -> bool {
+        self.ceiling
+    }
+    /// The ceiling asked (MB).
+    pub fn max_mb(&self) -> u64 {
+        self.max_mb
+    }
+    /// The most the job ever held at once (MB), as the kernel counts it: Windows any time (even after the
+    /// exit), Linux while the job runs; `None` where unknown. A caller compares it with `max_mb` to learn the
+    /// job came near its ceiling (and give it more next time).
+    pub fn peak_mb(&self) -> Option<u64> {
+        self.kernel.peak_mb(self.pid)
+    }
+    /// Did the job hit its ceiling (a commit refused, or the kernel reclaiming / killing at the limit)?
+    /// Windows any time (even after the exit), Linux while the job runs, `None` where unknown. A caller that
+    /// sees `Some(true)` on a failed job knows WHY it failed and gives it more the next time.
+    pub fn hit_ceiling(&self) -> Option<bool> {
+        self.kernel.hit(self.pid, self.max_mb)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.entry);
+    }
 }
 
 impl Job {
@@ -87,19 +125,20 @@ impl Job {
     pub fn id(&self) -> u32 {
         self.child.id()
     }
-    /// `true` when the kernel enforces the ceiling (Windows, Linux with systemd); `false` on macOS or a Linux
-    /// without systemd: the addition still held at start.
+    /// See `Hold::ceiling_enforced`.
     pub fn ceiling_enforced(&self) -> bool {
-        self.ceiling
+        self.hold.ceiling
+    }
+    pub fn hold(&self) -> &Hold {
+        &self.hold
     }
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.child.wait()
     }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.entry);
+    /// The child and the hold, apart. ⚠️ Keep the `Hold` until the child ended: dropping it early removes the
+    /// job from the ledger (others would no longer count it) and, on Windows, ends its tree.
+    pub fn into_parts(self) -> (Child, Hold) {
+        (self.child, self.hold)
     }
 }
 
@@ -189,7 +228,8 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     return Err(Error::Os(format!("ledger entry {}: {e}", entry.display())));
                 }
                 drop(lock);
-                return Ok(Job { child, entry, ceiling, kernel });
+                let pid = child.id();
+                return Ok(Job { child, hold: Hold { entry, ceiling, max_mb: req.max_mb, pid, kernel } });
             }
             Err(refusal) => {
                 let waitable: Vec<u32> = live_entries(&dir).into_iter().map(|(_, pid, _)| pid).collect();

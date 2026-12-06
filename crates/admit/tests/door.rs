@@ -101,6 +101,12 @@ fn door() {
     }
     let mut under = admit::run(&req("under", 1_200, false), &me, child("eat:400")).expect("admitted");
     assert!(under.wait().unwrap().success(), "a job under its ceiling failed");
+    // 5. The peak, as the kernel counts it: Windows keeps it after the exit (Linux only while the job runs),
+    //    the REFUSED try included (measured 06/12/2026: eat 300 under 64 => peak 301): peak > ceiling = it hit it.
+    if cfg!(windows) {
+        let (u, o) = (under.hold().peak_mb().expect("peak of a finished job"), over.hold().peak_mb().expect("peak"));
+        assert!((390..=1_200).contains(&u) && o > 64 && under.hold().hit_ceiling() == Some(false) && over.hold().hit_ceiling() == Some(true), "kernel peaks wrong: under {u} MB (ate 400), over {o} MB (ceiling 64: the refused try must show)");
+    }
 
     drop(over);
     drop(under);

@@ -25,6 +25,11 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 | Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + `poll` |
 | macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` |
 
+`job.hold().hit_ceiling()` says whether the job reached its ceiling (Windows: the kernel's peak counts the
+refused commit, readable after the exit; Linux: `memory.events`, readable while it runs), so a caller can
+give it more next time; `job.into_parts()` splits the `Child` from the `Hold` (ledger entry and ceiling) to
+wait on one thread and watch on another.
+
 Programs share the count through a ledger (one small file per running job, removed by the next reader
 once its process is gone) and one machine lock held only while deciding (milliseconds).
 

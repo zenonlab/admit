@@ -126,14 +126,19 @@ pub fn alive(pid: u32, start: u64) -> bool {
 /// What a ledger job holds: its cgroup's `memory.current` when it runs in an admit scope; otherwise unknown
 /// (its whole ceiling counted).
 pub fn job_used_mb(pid: u32, _key: Option<&str>) -> Option<u64> {
+    scope_mb(pid, "memory.current")
+}
+
+/// A byte count from `pid`'s admit scope (cgroup v2 file `file`), in MB.
+fn scope_mb(pid: u32, file: &str) -> Option<u64> {
     let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
     // Only OUR scope: right after start the child may still sit in its parent's cgroup, whose use is not its.
     if !path.rsplit('/').next()?.starts_with("admit-") {
         return None;
     }
-    let cur: u64 = fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current")).ok()?.trim().parse().ok()?;
-    Some(cur / (1024 * 1024))
+    let b: u64 = fs::read_to_string(format!("/sys/fs/cgroup{path}/{file}")).ok()?.trim().parse().ok()?;
+    Some(b / (1024 * 1024))
 }
 
 /// The machine lock: flock on `<ledger>/.lock` (released by the kernel when the holder dies).
@@ -154,6 +159,27 @@ impl MachineLock {
 
 /// Nothing to hold on Unix: the scope lives with its processes and systemd collects it.
 pub struct Kernel;
+
+impl Kernel {
+    /// The most the scope ever held (cgroup v2 `memory.peak`, Linux 5.19+), read while `pid` lives in it;
+    /// `None` once it ended (systemd collects the scope), on macOS, or without a scope.
+    pub fn peak_mb(&self, pid: u32) -> Option<u64> {
+        scope_mb(pid, "memory.peak")
+    }
+
+    /// Did the scope hit its MemoryMax? cgroup v2 `memory.events`: `max` counts the times usage reached the
+    /// limit, `oom_kill` the processes the kernel killed for it. Read while `pid` lives in the scope.
+    pub fn hit(&self, pid: u32, _max_mb: u64) -> Option<bool> {
+        let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+        if !path.rsplit('/').next()?.starts_with("admit-") {
+            return None;
+        }
+        let ev = fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.events")).ok()?;
+        let count = |k: &str| ev.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')?.trim().parse::<u64>().ok());
+        Some(count("max")? > 0 || count("oom_kill").unwrap_or(0) > 0)
+    }
+}
 
 /// How the command is wrapped: the systemd unit name when a hard ceiling is placed.
 pub struct Plan(Option<String>);
