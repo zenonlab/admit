@@ -68,6 +68,10 @@ pub struct Request<'a> {
     pub min_mb: Option<u64>,
     /// `true`: when refused while other jobs run, block until one of them ends, then decide again.
     pub wait: bool,
+    /// Memory the job will take OUTSIDE its own processes, MB: what it writes to a RAM disk (whose driver
+    /// holds that memory, out of the job's kernel ceiling). Counted whole in the addition and the ledger
+    /// while the job runs, never enforced by admit (the caller bounds it, e.g. a disk floor). 0 = none.
+    pub beside_mb: u64,
     /// Windows only: creation flags the caller wants (e.g. BELOW_NORMAL_PRIORITY_CLASS); admit adds
     /// CREATE_SUSPENDED itself (the job is placed under its ceiling before its first instruction).
     pub windows_creation_flags: u32,
@@ -185,7 +189,9 @@ pub fn holders(settings: &Settings) -> Vec<Held> {
     let mut held = Vec::new();
     for (path, pid, entry) in live_entries(&dir) {
         let _ = path;
-        held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb, used_mb: os::job_used_mb(pid, entry.key.as_deref()) });
+        // Its beside part is held whole: nothing tells how much of it the job already wrote.
+        let used = os::job_used_mb(pid, entry.key.as_deref());
+        held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb.saturating_add(entry.beside_mb), used_mb: used });
     }
     for (name, cap) in &settings.reserves {
         let used = os::processes_named(name);
@@ -218,10 +224,12 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
         let held = holders(&settings);
         let left = memory_left_mb();
-        let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(left, &held, settings.floor_mb, min, req.max_mb));
+        // The beside part is fixed: what is left for the ceiling is the room minus it.
+        let room = left.map(|l| l.saturating_sub(req.beside_mb));
+        let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(room, &held, settings.floor_mb, min, req.max_mb));
         let sized = Request { max_mb: want, ..req.clone() };
         let req = &sized;
-        match admit_decide::admit(left, &held, settings.floor_mb, req.max_mb) {
+        match admit_decide::admit(left, &held, settings.floor_mb, req.max_mb.saturating_add(req.beside_mb)) {
             Ok(()) => {
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);
@@ -229,7 +237,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
-                let line = admit_decide::ledger_line(req.max_mb, &key, req.name);
+                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
                 if let Err(e) = write_entry(&entry, &line) {
                     drop(kernel);

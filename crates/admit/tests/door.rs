@@ -42,7 +42,7 @@ fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
 }
 
 fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
-    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0 }
+    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0, beside_mb: 0 }
 }
 
 #[test]
@@ -76,6 +76,23 @@ fn door() {
     .expect("holder admitted");
     let held = admit::holders(&admit::settings().unwrap());
     assert!(held.iter().any(|h| h.name.starts_with("holder") && h.max_mb == 2_000), "{held:?}");
+    // 2b. What a job writes OUTSIDE its processes (a RAM disk) counts too: a small ceiling with a beside part
+    //     bigger than the machine is refused, and an admitted one is held as ceiling + beside.
+    match admit::run(&admit::Request { beside_mb: left + 1_000_000, ..req("beside", 64, false) }, &me, child("eat:1")) {
+        Err(admit::Error::Refused(r)) => assert!(r.to_string().contains("asked"), "{r}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a job started although what it writes beside could not fit"),
+    }
+    let mut beside = admit::run(&admit::Request { beside_mb: 300, ..req("beside", 64, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("beside admitted");
+    let held = admit::holders(&admit::settings().unwrap());
+    assert!(held.iter().any(|h| h.name.starts_with("beside") && h.max_mb == 364), "beside part not held: {held:?}");
+    drop(beside.child().stdin.take());
+    assert!(beside.wait().unwrap().success());
+    drop(beside);
     let now = admit::memory_left_mb().unwrap();
     match admit::run(&req("squeezed", now.saturating_sub(1_000), false), &me, child("eat:1")) {
         Err(admit::Error::Refused(r)) => assert!(r.to_string().contains("holder"), "{r}"),

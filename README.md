@@ -7,7 +7,7 @@ memory cannot prevent it: a build commits gigabytes between two looks. An additi
 calls `admit::run` instead of `Command::spawn`:
 
 ```rust
-let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0 };
+let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0 };
 let mut job = admit::run(&req, "cargo", |c| { c.args(["build", "--release"]); })?;
 let status = job.wait()?;
 ```
@@ -24,6 +24,9 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 | Windows | min(commit left, RAM available) | job object `JobMemoryLimit`, kill on close | `WaitForMultipleObjects` on the holders |
 | Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + `poll` |
 | macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` |
+
+`beside_mb` is memory the job takes OUTSIDE its processes (files it writes to a RAM disk, whose driver holds
+that memory beyond the job's kernel ceiling): counted whole in the addition and the ledger while it runs.
 
 `min_mb: Some(n)` asks for whatever fits between `n` and `max_mb`, decided under the lock (`job.hold().max_mb()`
 says what it got). `job.hold().hit_ceiling()` says whether the job reached its ceiling (Windows: the kernel's peak counts the

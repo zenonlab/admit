@@ -130,15 +130,17 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
 /// One ledger entry: a running job's declared ceiling, the kernel object holding it (`key`: a Windows job
 /// name, `-` when none) and its name. File name = `<pid>-<start>`, the process's identity (a pid alone is
 /// reused).
-pub fn ledger_line(max_mb: u64, key: &str, name: &str) -> String {
+pub fn ledger_line(max_mb: u64, beside_mb: u64, key: &str, name: &str) -> String {
     let key = if key.is_empty() { "-".to_string() } else { key.replace(char::is_whitespace, "_") };
-    format!("{max_mb} {key} {}\n", name.replace(['\n', '\r'], " "))
+    format!("{max_mb}+{beside_mb} {key} {}\n", name.replace(['\n', '\r'], " "))
 }
 
 /// A ledger entry read back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub max_mb: u64,
+    /// Memory the job takes OUTSIDE its process tree (a RAM disk it writes to): counted whole while it runs.
+    pub beside_mb: u64,
     /// `None` when the job has no kernel object (no hard ceiling on this OS).
     pub key: Option<String>,
     pub name: String,
@@ -147,10 +149,11 @@ pub struct Entry {
 /// Reads a ledger entry back; `None` = torn or foreign (then the reader drops it).
 pub fn parse_ledger_line(text: &str) -> Option<Entry> {
     let mut w = text.trim_end().splitn(3, ' ');
-    let max_mb = w.next()?.parse().ok()?;
+    let (max, beside) = w.next()?.split_once('+')?;
+    let (max_mb, beside_mb) = (max.parse().ok()?, beside.parse().ok()?);
     let key = w.next()?;
     let name = w.next()?.to_string();
-    Some(Entry { max_mb, key: (key != "-").then(|| key.to_string()), name })
+    Some(Entry { max_mb, beside_mb, key: (key != "-").then(|| key.to_string()), name })
 }
 
 /// `<pid>-<start>` of a ledger file name.
@@ -226,9 +229,11 @@ mod tests {
 
     #[test]
     fn ledger_round_trip() {
-        let e = parse_ledger_line(&ledger_line(2048, "Global\\admit job", "coquille\nbuild")).unwrap();
-        assert_eq!(e, Entry { max_mb: 2048, key: Some("Global\\admit_job".into()), name: "coquille build".into() });
-        assert_eq!(parse_ledger_line(&ledger_line(1, "", "x")).unwrap().key, None);
+        let e = parse_ledger_line(&ledger_line(2048, 300, "Global\\admit job", "coquille\nbuild")).unwrap();
+        assert_eq!(e, Entry { max_mb: 2048, beside_mb: 300, key: Some("Global\\admit_job".into()), name: "coquille build".into() });
+        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", "x")).unwrap().key, None);
+        // A line without its beside part (torn, or written by a foreign format) is dropped, never half-read.
+        assert_eq!(parse_ledger_line("12 - x"), None);
         assert_eq!(parse_ledger_line("x y z"), None);
         assert_eq!(parse_ledger_line("12 key"), None);
         assert_eq!(parse_ledger_name("1234-998877"), Some((1234, 998_877)));
