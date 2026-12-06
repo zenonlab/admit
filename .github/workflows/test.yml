@@ -34,5 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 — pinned 2026-12-04
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --workspace --locked -q --no-run
-      - run: for t in target/debug/deps/door-*; do case $t in *.d) ;; *) sudo env ADMIT_REQUIRE_CEILING=1 "$t" --test-threads=1;; esac; done
+      - run: cargo test -p admit --test door --locked -q --no-run
+      - run: cargo test -p admit --test door --locked -q -- --test-threads=1
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env ADMIT_REQUIRE_CEILING=1

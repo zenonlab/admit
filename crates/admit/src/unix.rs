@@ -4,7 +4,9 @@
 //! Signatures from the Linux and Apple manual pages; every call writes only into locals of the size given.
 #![allow(unsafe_code)]
 
-use std::ffi::{OsStr, c_int, c_void};
+use std::ffi::{OsStr, c_int};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
