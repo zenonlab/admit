@@ -151,6 +151,10 @@ impl Owned {
         (!h.is_null() && h != INVALID).then_some(Owned(h))
     }
 }
+// SAFETY: a kernel handle is a process-wide number, valid from any thread (Microsoft, "Handles and Objects");
+// Owned is never shared (&) for writing, so moving it to another thread is sound. Without this a Hold could not
+// be watched on another thread than the one that started the job (Job::into_parts's whole purpose).
+unsafe impl Send for Owned {}
 impl Drop for Owned {
     fn drop(&mut self) {
         // SAFETY: a handle this module opened and owns, closed exactly once.

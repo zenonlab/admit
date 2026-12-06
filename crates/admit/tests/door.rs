@@ -42,7 +42,7 @@ fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
 }
 
 fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
-    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0, beside_mb: 0 }
+    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false }
 }
 
 #[test]
@@ -135,5 +135,46 @@ fn door() {
 
     drop(over);
     drop(under);
+
+    // 6. The relay: a build that yields (priority 1) holds room a more important job (priority 2) needs. The
+    //    newcomer asks it to give way, holds its claim against a less important sneak, starts once the build
+    //    stopped, and the build starts again by itself after it (its owner restarts it with `wait`).
+    let mut build = admit::run(&admit::Request { priority: 1, yields: true, ..req("build", 1_000, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("build admitted");
+    assert!(build.hold().asked_to_yield().is_none(), "asked before anyone needed room");
+    let left = admit::memory_left_mb().unwrap();
+    let owner = std::thread::spawn(move || {
+        let me = std::env::current_exe().unwrap();
+        // The owner's watch turn (forge looks every second); bounded, a test never hangs.
+        let mut who = None;
+        for _ in 0..500 {
+            who = build.hold().asked_to_yield();
+            if who.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let who = who.expect("the build was never asked to give way");
+        let sneak = match admit::run(&req("sneak", 300, false), &me, child("eat:1")) {
+            Err(admit::Error::Refused(r)) => r.to_string(),
+            Err(e) => panic!("{e}"),
+            Ok(_) => "started".to_string(),
+        };
+        drop(build.child().stdin.take());
+        assert!(build.wait().unwrap().success());
+        drop(build);
+        let mut again = admit::run(&admit::Request { priority: 1, yields: true, ..req("build", 1_000, true) }, &me, child("eat:1")).expect("the build starts again after the relay");
+        (who, sneak, again.wait().unwrap().success())
+    });
+    let mut ai = admit::run(&admit::Request { priority: 2, ..req("ai answer", left - 700, true) }, &me, child("eat:1")).expect("the important job got the room");
+    assert!(ai.wait().unwrap().success());
+    drop(ai);
+    let (who, sneak, again) = owner.join().unwrap();
+    assert_eq!(who, "ai answer");
+    assert!(sneak.contains("ai answer (waiting, priority 2)"), "a less important newcomer took the room promised to a waiting job: {sneak}");
+    assert!(again, "the build that gave way did not end well after starting again");
     let _ = std::fs::remove_dir_all(&base);
 }

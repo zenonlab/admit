@@ -127,12 +127,49 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
     Ok(s)
 }
 
+/// How much a job matters and whether stopping it loses only time. The scale is the fleet's, the same on
+/// every machine: 0 background work nobody waits for, 1 builds, 2 what the human is waiting for (an answer
+/// of the local AI), higher for whatever a machine file of the caller decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rank {
+    pub priority: u8,
+    /// `true`: its owner restarts it when asked to give way (`Hold::asked_to_yield`), so a more important job
+    /// may ask it to stop. `false`: never asked, whatever its priority (a job that would lose its work).
+    pub yields: bool,
+}
+
+fn clean_name(name: &str) -> String {
+    name.replace(['\n', '\r'], " ").trim_start_matches('^').to_string()
+}
+
 /// One ledger entry: a running job's declared ceiling, the kernel object holding it (`key`: a Windows job
-/// name, `-` when none) and its name. File name = `<pid>-<start>`, the process's identity (a pid alone is
-/// reused).
-pub fn ledger_line(max_mb: u64, beside_mb: u64, key: &str, name: &str) -> String {
+/// name, `-` when none), its rank and its name. File name = `<pid>-<start>`, the process's identity (a pid
+/// alone is reused).
+/// ⚠️ The rank is a token AFTER the key (`^<priority><y|n>`): a reader that predates ranks reads it as the
+/// start of the name, so it still counts the job whole. NEVER put it before the key.
+pub fn ledger_line(max_mb: u64, beside_mb: u64, key: &str, rank: Rank, name: &str) -> String {
     let key = if key.is_empty() { "-".to_string() } else { key.replace(char::is_whitespace, "_") };
-    format!("{max_mb}+{beside_mb} {key} {}\n", name.replace(['\n', '\r'], " "))
+    format!("{max_mb}+{beside_mb} {key} ^{}{} {}\n", rank.priority, if rank.yields { 'y' } else { 'n' }, clean_name(name))
+}
+
+fn parse_rank(token: &str) -> Option<Rank> {
+    let t = token.strip_prefix('^')?;
+    let (p, y) = t.split_at(t.len().checked_sub(1)?);
+    let yields = match y {
+        "y" => true,
+        "n" => false,
+        _ => return None,
+    };
+    Some(Rank { priority: p.parse().ok()?, yields })
+}
+
+/// Splits `^<rank> <name>`; a rest without a rank (a line from before ranks) is rank 0, never asked to yield.
+fn rank_and_name(rest: &str) -> (Rank, String) {
+    let (first, name) = rest.split_once(' ').unwrap_or((rest, ""));
+    match parse_rank(first) {
+        Some(r) => (r, name.to_string()),
+        None => (Rank::default(), rest.to_string()),
+    }
 }
 
 /// A ledger entry read back.
@@ -143,6 +180,7 @@ pub struct Entry {
     pub beside_mb: u64,
     /// `None` when the job has no kernel object (no hard ceiling on this OS).
     pub key: Option<String>,
+    pub rank: Rank,
     pub name: String,
 }
 
@@ -152,14 +190,72 @@ pub fn parse_ledger_line(text: &str) -> Option<Entry> {
     let (max, beside) = w.next()?.split_once('+')?;
     let (max_mb, beside_mb) = (max.parse().ok()?, beside.parse().ok()?);
     let key = w.next()?;
-    let name = w.next()?.to_string();
-    Some(Entry { max_mb, beside_mb, key: (key != "-").then(|| key.to_string()), name })
+    let (rank, name) = rank_and_name(w.next()?);
+    Some(Entry { max_mb, beside_mb, key: (key != "-").then(|| key.to_string()), rank, name })
 }
 
 /// `<pid>-<start>` of a ledger file name.
 pub fn parse_ledger_name(file: &str) -> Option<(u32, u64)> {
     let (p, s) = file.split_once('-')?;
     Some((p.parse().ok()?, s.parse().ok()?))
+}
+
+/// A request WAITING for room, written beside the ledger (`<pid>-<start>.<n>.want`) while it waits: a less
+/// important request counts it as held, so a job that gave way, or any newcomer of lower priority, never
+/// takes the room freed for it. Same rank token as a ledger line.
+pub fn claim_line(want_mb: u64, priority: u8, name: &str) -> String {
+    format!("{want_mb} ^{priority}n {}\n", clean_name(name))
+}
+
+/// A claim read back: (MB wanted, priority, name); `None` = torn.
+pub fn parse_claim_line(text: &str) -> Option<(u64, u8, String)> {
+    let (want, rest) = text.trim_end().split_once(' ')?;
+    let (first, name) = rest.split_once(' ').unwrap_or((rest, ""));
+    Some((want.parse().ok()?, parse_rank(first)?.priority, name.to_string()))
+}
+
+/// `<pid>-<start>` of a claim file name (`<pid>-<start>.<n>.want`).
+pub fn parse_claim_name(file: &str) -> Option<(u32, u64)> {
+    let stem = file.strip_suffix(".want")?;
+    let (id, _n) = stem.split_once('.')?;
+    parse_ledger_name(id)
+}
+
+/// The claims a request of `priority` must count: only those of a STRICTLY higher priority (equals queue on
+/// the kernel's wake-ups, as before ranks existed). Each is held whole: nothing of it is used yet.
+pub fn claims_above(priority: u8, claims: &[(u64, u8, String)]) -> Vec<Held> {
+    claims.iter().filter(|(_, p, _)| *p > priority).map(|(w, p, n)| Held { name: format!("{n} (waiting, priority {p})"), max_mb: *w, used_mb: Some(0) }).collect()
+}
+
+/// A running job that may be asked to give way: its index in the `held` list given to `yield_plan`, its rank
+/// and its start (a larger start = younger = less work lost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub held: usize,
+    pub rank: Rank,
+    pub born: u64,
+}
+
+/// Which running jobs to ask to give way so a job of `want_mb` at `priority` fits, or `None` when even all of
+/// them would not make room (then nobody is stopped for nothing). Only jobs that YIELD and matter LESS are
+/// asked; the least important first, then the youngest (it lost the least work), and no more than needed.
+/// Stopping one frees its whole entry: what it uses comes back to `left`, what it may still take leaves the sum.
+pub fn yield_plan(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64, priority: u8, candidates: &[Candidate]) -> Option<Vec<usize>> {
+    let mut left = left_mb?;
+    let mut order: Vec<&Candidate> = candidates.iter().filter(|c| c.rank.yields && c.rank.priority < priority && c.held < held.len()).collect();
+    order.sort_by(|a, b| a.rank.priority.cmp(&b.rank.priority).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
+    let mut gone = vec![false; held.len()];
+    let mut chosen = Vec::new();
+    for c in order {
+        gone[c.held] = true;
+        left = left.saturating_add(held[c.held].used_mb.unwrap_or(0));
+        chosen.push(c.held);
+        let rest: Vec<Held> = held.iter().zip(&gone).filter(|(_, g)| !**g).map(|(h, _)| h.clone()).collect();
+        if admit(Some(left), &rest, floor_mb, want_mb).is_ok() {
+            return Some(chosen);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -228,10 +324,56 @@ mod tests {
     }
 
     #[test]
+    fn a_job_that_matters_more_asks_the_least_important_youngest_yielding_jobs_only() {
+        let r = |priority, yields| Rank { priority, yields };
+        // left 8 000; held: an old build 3 000 (used 1 000), a young build 3 000 (used 500), a render 2 000
+        // (used 0, never yields), the floor 1 000.
+        let held = [h("old build", 3_000, Some(1_000)), h("young build", 3_000, Some(500)), h("render", 2_000, Some(0))];
+        let c = [
+            Candidate { held: 0, rank: r(1, true), born: 10 },
+            Candidate { held: 1, rank: r(1, true), born: 20 },
+            Candidate { held: 2, rank: r(0, false), born: 5 },
+        ];
+        // An AI answer (priority 2) of 2 000: stopping the young build alone frees 500 + 2 500: enough.
+        assert!(admit(Some(8_000), &held, 1_000, 2_000).is_err());
+        assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 2, &c), Some(vec![1]));
+        // 4 500: both builds, the young one first.
+        assert_eq!(yield_plan(Some(8_000), &held, 1_000, 4_500, 2, &c), Some(vec![1, 0]));
+        // More than stopping every yielding job frees: nobody is stopped for nothing.
+        assert_eq!(yield_plan(Some(8_000), &held, 1_000, 9_000, 2, &c), None);
+        // An equal priority asks nobody (equals wait their turn); nor does an unreadable machine.
+        assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 1, &c), None);
+        assert_eq!(yield_plan(None, &held, 1_000, 2_000, 2, &c), None);
+        // The least important goes first, whatever its age.
+        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1 }, Candidate { held: 1, rank: r(1, true), born: 99 }];
+        assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 2, &c2), Some(vec![0]));
+    }
+
+    #[test]
+    fn a_waiting_claim_holds_its_room_against_less_important_requests_only() {
+        let claims = [(5_000, 2, "ai answer".to_string()), (800, 1, "build".to_string())];
+        let for_build = claims_above(1, &claims);
+        assert_eq!(for_build, vec![h("ai answer (waiting, priority 2)", 5_000, Some(0))]);
+        assert_eq!(claims_above(0, &claims).len(), 2);
+        assert!(claims_above(2, &claims).is_empty());
+        let line = claim_line(5_000, 2, "^ai\nanswer");
+        assert_eq!(parse_claim_line(&line), Some((5_000, 2, "ai answer".into())));
+        assert_eq!(parse_claim_line("5000 x"), None);
+        assert_eq!(parse_claim_name("12-34.7.want"), Some((12, 34)));
+        assert_eq!(parse_claim_name("12-34"), None);
+        assert_eq!(parse_ledger_name("12-34.7.want"), None, "a claim is never read as a running job");
+    }
+
+    #[test]
     fn ledger_round_trip() {
-        let e = parse_ledger_line(&ledger_line(2048, 300, "Global\\admit job", "coquille\nbuild")).unwrap();
-        assert_eq!(e, Entry { max_mb: 2048, beside_mb: 300, key: Some("Global\\admit_job".into()), name: "coquille build".into() });
-        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", "x")).unwrap().key, None);
+        let rank = Rank { priority: 2, yields: true };
+        let e = parse_ledger_line(&ledger_line(2048, 300, "Global\\admit job", rank, "^coquille\nbuild")).unwrap();
+        assert_eq!(e, Entry { max_mb: 2048, beside_mb: 300, key: Some("Global\\admit_job".into()), rank, name: "coquille build".into() });
+        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", Rank::default(), "x")).unwrap().key, None);
+        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", rank, "")).unwrap().name, "");
+        // A line from before ranks: counted whole, rank 0, never asked to yield.
+        let old = parse_ledger_line("12+0 - forge coquille").unwrap();
+        assert_eq!((old.max_mb, old.rank, old.name.as_str()), (12, Rank::default(), "forge coquille"));
         // A line without its beside part (torn, or written by a foreign format) is dropped, never half-read.
         assert_eq!(parse_ledger_line("12 - x"), None);
         assert_eq!(parse_ledger_line("x y z"), None);

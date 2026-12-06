@@ -72,6 +72,13 @@ pub struct Request<'a> {
     /// holds that memory, out of the job's kernel ceiling). Counted whole in the addition and the ledger
     /// while the job runs, never enforced by admit (the caller bounds it, e.g. a disk floor). 0 = none.
     pub beside_mb: u64,
+    /// How much the job matters (`Rank::priority`: 0 background, 1 builds, 2 what the human waits for). A
+    /// waiting request of higher priority asks running jobs of lower priority that YIELD to give way, and the
+    /// room it waits for is held against every less important request (its claim).
+    pub priority: u8,
+    /// `true`: the caller restarts this job when `Hold::asked_to_yield` says so (it loses only time). The
+    /// caller MUST then look at it in its own watch turn (forge: every second) and stop the job.
+    pub yields: bool,
     /// Windows only: creation flags the caller wants (e.g. BELOW_NORMAL_PRIORITY_CLASS); admit adds
     /// CREATE_SUSPENDED itself (the job is placed under its ceiling before its first instruction).
     pub windows_creation_flags: u32,
@@ -117,13 +124,69 @@ impl Hold {
     pub fn hit_ceiling(&self) -> Option<bool> {
         self.kernel.hit(self.pid, self.max_mb)
     }
+    /// `Some(who)`: a more important job waits for the room this one holds (only for a job started with
+    /// `yields`). The caller stops the job, drops this hold, then starts it again with `wait`: the door lets it
+    /// back once the more important job no longer needs the room. A request whose asker died is void.
+    pub fn asked_to_yield(&self) -> Option<String> {
+        let text = fs::read_to_string(yield_mark(&self.entry)).ok()?;
+        let (asker, who) = text.trim_end().split_once(' ')?;
+        let (pid, start) = admit_decide::parse_ledger_name(asker)?;
+        os::alive(pid, start).then(|| who.to_string())
+    }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.entry);
+        let _ = fs::remove_file(yield_mark(&self.entry));
     }
 }
+
+/// The file through which a waiting job asks a running one to give way: `<entry>.yield`, holding the asker's
+/// `<pid>-<start>` and name.
+fn yield_mark(entry: &Path) -> PathBuf {
+    entry.with_extension("yield")
+}
+
+/// A waiting request's claim (`<pid>-<start>.<n>.want`): removed when the request starts or gives up.
+struct Claim(Option<PathBuf>);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Live claims of other requests (dead ones removed): (MB, priority, name).
+fn live_claims(dir: &Path, mine: Option<&Path>) -> Vec<(u64, u8, String)> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let path = e.path();
+        if Some(path.as_path()) == mine {
+            continue;
+        }
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else { continue };
+        let Some((pid, start)) = admit_decide::parse_claim_name(file) else { continue };
+        match fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_claim_line(&t)) {
+            Some(c) if os::alive(pid, start) => out.push(c),
+            _ => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    out
+}
+
+/// This process's identity as the ledger names it.
+fn me() -> String {
+    let pid = std::process::id();
+    format!("{pid}-{}", os::start_time(pid).unwrap_or(0))
+}
+
+static CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Job {
     pub fn child(&mut self) -> &mut Child {
@@ -185,10 +248,14 @@ pub fn memory_left_mb() -> Option<u64> {
 
 /// Everything that may still grow right now: running jobs of the ledger and reserved processes present.
 pub fn holders(settings: &Settings) -> Vec<Held> {
-    let dir = ledger_dir();
+    held_from(&live_entries(&ledger_dir()), settings)
+}
+
+/// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
+fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> Vec<Held> {
     let mut held = Vec::new();
-    for (path, pid, entry) in live_entries(&dir) {
-        let _ = path;
+    for (_, pid, entry) in entries {
+        let pid = *pid;
         // Its beside part is held whole: nothing tells how much of it the job already wrote.
         let used = os::job_used_mb(pid, entry.key.as_deref());
         held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb.saturating_add(entry.beside_mb), used_mb: used });
@@ -220,9 +287,16 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let dir = ledger_dir();
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
     let mut configure = Some(configure);
+    let mut claim = Claim(None);
+    // Running jobs this request asked to give way (their marks are withdrawn if it starts without them).
+    let mut asked: Vec<PathBuf> = Vec::new();
     loop {
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
-        let held = holders(&settings);
+        let entries = live_entries(&dir);
+        let mut held = held_from(&entries, &settings);
+        // The room more important waiting requests were promised is held too: a job that gave way, or a
+        // newcomer, never takes it first.
+        held.extend(admit_decide::claims_above(req.priority, &live_claims(&dir, claim.0.as_deref())));
         let left = memory_left_mb();
         // The beside part is fixed: what is left for the ceiling is the room minus it.
         let room = left.map(|l| l.saturating_sub(req.beside_mb));
@@ -237,22 +311,52 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
-                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, req.name);
+                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields }, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
                 if let Err(e) = write_entry(&entry, &line) {
                     drop(kernel);
                     return Err(Error::Os(format!("ledger entry {}: {e}", entry.display())));
                 }
+                // Room came without them: the jobs still asked keep running.
+                for m in asked.iter().map(|e| yield_mark(e)) {
+                    let _ = fs::remove_file(m);
+                }
+                drop(claim);
                 drop(lock);
                 let pid = child.id();
                 return Ok(Job { child, hold: Hold { entry, ceiling, max_mb: req.max_mb, pid, kernel } });
             }
             Err(refusal) => {
-                let waitable: Vec<u32> = live_entries(&dir).into_iter().map(|(_, pid, _)| pid).collect();
-                drop(lock);
+                let waitable: Vec<u32> = entries.iter().map(|(_, pid, _)| *pid).collect();
                 if !req.wait || waitable.is_empty() {
                     return Err(Error::Refused(refusal));
                 }
+                // Less important jobs that yield are asked to give way, the fewest that make room (pure:
+                // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
+                let candidates: Vec<admit_decide::Candidate> = entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (path, _, e))| {
+                        let born = path.file_name()?.to_str().and_then(admit_decide::parse_ledger_name)?.1;
+                        Some(admit_decide::Candidate { held: i, rank: e.rank, born })
+                    })
+                    .collect();
+                let want = req.max_mb.saturating_add(req.beside_mb);
+                if let Some(plan) = admit_decide::yield_plan(left, &held, settings.floor_mb, want, req.priority, &candidates) {
+                    for i in plan {
+                        let entry = &entries[i].0;
+                        if write_entry(&yield_mark(entry), &format!("{} {}\n", me(), req.name)).is_ok() && !asked.contains(entry) {
+                            asked.push(entry.clone());
+                        }
+                    }
+                }
+                if claim.0.is_none() {
+                    let p = dir.join(format!("{}.{}.want", me(), CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+                    write_entry(&p, &admit_decide::claim_line(want, req.priority, req.name)).map_err(|e| Error::Os(format!("claim {}: {e}", p.display())))?;
+                    claim.0 = Some(p);
+                }
+                drop(lock);
+                // Any end re-decides (the kernel wakes us): an asked job, or any other that freed room.
                 os::wait_any_exit(&waitable).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
             }
         }

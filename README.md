@@ -7,7 +7,7 @@ memory cannot prevent it: a build commits gigabytes between two looks. An additi
 calls `admit::run` instead of `Command::spawn`:
 
 ```rust
-let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0 };
+let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 1, yields: true };
 let mut job = admit::run(&req, "cargo", |c| { c.args(["build", "--release"]); })?;
 let status = job.wait()?;
 ```
@@ -39,6 +39,20 @@ work where the kernel ceiling does not reach (WSL, a VM) applies the same number
 
 Programs share the count through a ledger (one small file per running job, removed by the next reader
 once its process is gone) and one machine lock held only while deciding (milliseconds).
+
+## Relay: priority and yield
+`priority` says how much a job matters (0 background work nobody waits for, 1 builds, 2 what the human waits
+for, such as a local AI's answer); `yields: true` says its owner restarts it when asked (it loses only time).
+A waiting request that does not fit:
+- asks the fewest running jobs that yield AND matter less to give way: the least important first, then the
+  youngest (`admit_decide::yield_plan`); never anyone when even all of them would not make room;
+- writes a claim beside the ledger while it waits, held against every LESS important request, so neither the
+  job that gave way nor a newcomer takes the room first (equal priorities queue on the kernel's wake-ups);
+- starts on the kernel's wake-up once room is there, and withdraws its asks if room came without them.
+
+The owner of a yielding job looks at `hold.asked_to_yield()` in its own watch turn, stops the job, drops the
+hold, and starts it again with `wait: true`: the door lets it back once the more important job is done.
+A ledger line written before ranks reads as priority 0, never asked: mixed versions stay safe.
 
 ## The machine file
 `%ProgramData%\admit\machine.conf` (Windows), `/etc/admit.conf` (Unix), or the file `ADMIT_MACHINE_CONF`
