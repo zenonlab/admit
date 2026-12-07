@@ -78,7 +78,8 @@ names. Absent: a 3072 MB floor and no reserve.
     reserve vmmemWSL 10240        # a process that grows outside admit up to a cap the kernel enforces
     reserve RamDyn.exe 12288      # (a VM capped by its hypervisor, a RAM disk capped by its size)
 
-A reserved process counts its cap minus what it already holds. An unknown key, a repeated `floor-mb` or a
+A reserved process counts its cap minus what it already holds (Windows: a process no handle opens, such as a
+VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` or a
 bad number is refused by name, never defaulted.
 
 ## What it does not cover

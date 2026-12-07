@@ -125,6 +125,25 @@ unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
 }
 
+#[link(name = "pdh")]
+unsafe extern "system" {
+    fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut HANDLE) -> u32;
+    fn PdhAddEnglishCounterW(query: HANDLE, path: *const u16, user: usize, counter: *mut HANDLE) -> u32;
+    fn PdhCollectQueryData(query: HANDLE) -> u32;
+    fn PdhGetFormattedCounterArrayW(counter: HANDLE, format: u32, size: *mut u32, count: *mut u32, items: *mut PdhItem) -> u32;
+    fn PdhCloseQuery(query: HANDLE) -> u32;
+}
+
+/// PDH_FMT_COUNTERVALUE_ITEM_W with a PDH_FMT_LARGE value: name, status, 8-byte aligned union.
+#[repr(C)]
+struct PdhItem {
+    name: *const u16,
+    status: u32,
+    value: i64,
+}
+
+const PDH_FMT_LARGE: u32 = 0x0400;
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const QUERY_LIMITED: u32 = 0x1000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const JOB_QUERY: u32 = 0x0004;
@@ -202,7 +221,72 @@ pub fn processes_named(name: &str) -> Vec<Option<u64>> {
             out.push(process_private_mb(pid));
         }
     });
+    // 🛑 A pool the door reserves usually runs as SYSTEM (vmmemWSL, a RAM disk service): OpenProcess is refused
+    //    (error 5, measured 07/12/2026), the whole cap was then counted ON TOP of what memory left already
+    //    subtracts, every request was refused, so no reserve was ever written, and the PC froze when those
+    //    pools grew uncounted. The Process performance object gives the same private commit with no handle.
+    //    Used only when a handle is refused, and only when it sees exactly as many processes.
+    if out.iter().any(Option::is_none)
+        && let Some(seen) = pdh_private_mb(&want)
+        && seen.len() == out.len()
+    {
+        return seen.into_iter().map(Some).collect();
+    }
     out
+}
+
+/// `\Process(*)\Private Bytes` (English path, any Windows language) of every instance named `want` or
+/// `want#n` (the counter's own numbering of same-named processes); `None` = the counters cannot be read.
+fn pdh_private_mb(want: &str) -> Option<Vec<u64>> {
+    let mut q: HANDLE = std::ptr::null_mut();
+    // SAFETY: out-parameters are locals; the query is closed by the guard below.
+    if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut q) } != 0 {
+        return None;
+    }
+    struct Query(HANDLE);
+    impl Drop for Query {
+        fn drop(&mut self) {
+            // SAFETY: a query opened above, closed once.
+            unsafe { PdhCloseQuery(self.0) };
+        }
+    }
+    let q = Query(q);
+    let path = wide(OsStr::new("\\Process(*)\\Private Bytes"));
+    let mut c: HANDLE = std::ptr::null_mut();
+    // SAFETY: path is NUL-terminated; out-parameter local.
+    if unsafe { PdhAddEnglishCounterW(q.0, path.as_ptr(), 0, &mut c) } != 0 || unsafe { PdhCollectQueryData(q.0) } != 0 {
+        return None;
+    }
+    let (mut size, mut count) = (0u32, 0u32);
+    // SAFETY: first call with no buffer asks the size, as documented.
+    if unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE, &mut size, &mut count, std::ptr::null_mut()) } != PDH_MORE_DATA {
+        return None;
+    }
+    // u64 buffer: 8-byte alignment of the items; the names live after them in the same buffer.
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+    let items = buf.as_mut_ptr() as *mut PdhItem;
+    // SAFETY: the buffer has at least `size` bytes, as the first call asked.
+    if unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_LARGE, &mut size, &mut count, items) } != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..count as usize {
+        // SAFETY: `count` items were written at the start of the buffer.
+        let it = unsafe { &*items.add(i) };
+        // SAFETY: each name is a NUL-terminated string inside the same buffer.
+        let name = unsafe {
+            let mut n = 0;
+            while *it.name.add(n) != 0 {
+                n += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(it.name, n))
+        };
+        let base = name.split('#').next().unwrap_or("").to_ascii_lowercase();
+        if base == want && it.status <= 1 && it.value >= 0 {
+            out.push(it.value as u64 / MB);
+        }
+    }
+    Some(out)
 }
 
 fn each_process(mut f: impl FnMut(u32, &str)) {
@@ -374,4 +458,19 @@ pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
     // SAFETY: live handles, count given.
     let r = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, INFINITE) };
     if r < raw.len() as u32 { Ok(()) } else { Err(io::Error::last_os_error().to_string()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 07/12/2026: a pool the door reserves runs as SYSTEM, OpenProcess is refused (error 5) and its whole cap
+    /// was counted on top of what it held, so every request was refused and no reserve was ever written. The
+    /// System process (pid 4) is never openable without privileges: its private commit must still be read.
+    #[test]
+    fn a_process_no_handle_opens_is_still_read() {
+        let seen = processes_named("System");
+        assert!(!seen.is_empty(), "the System process was not even listed");
+        assert!(seen.iter().all(Option::is_some), "a present process read as unknown: its whole cap would be reserved again: {seen:?}");
+    }
 }
