@@ -251,6 +251,31 @@ pub fn holders(settings: &Settings) -> Vec<Held> {
     held_from(&live_entries(&ledger_dir()), settings)
 }
 
+/// A running job of the ledger, for a human or a tool asking what is still held.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Running {
+    pub name: String,
+    pub pid: u32,
+    pub priority: u8,
+    pub yields: bool,
+    /// Seconds since its entry was written (its start); `None` when the system cannot tell.
+    pub age_s: Option<u64>,
+}
+
+/// The jobs running through the door now (dead entries removed), oldest pid first.
+pub fn running() -> Vec<Running> {
+    live_entries(&ledger_dir())
+        .into_iter()
+        .map(|(path, pid, e)| Running {
+            name: e.name,
+            pid,
+            priority: e.rank.priority,
+            yields: e.rank.yields,
+            age_s: fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()),
+        })
+        .collect()
+}
+
 /// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
 fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> Vec<Held> {
     let mut held = Vec::new();

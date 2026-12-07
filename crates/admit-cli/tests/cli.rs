@@ -72,6 +72,15 @@ fn the_program_is_the_same_door() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(mark.exists(), "the yielding command never started");
+    // `jobs`: the running job in its stable form, filtered by priority; a bad filter is a usage error.
+    let jobs = |a: &[&str]| String::from_utf8(admit(&base).arg("jobs").args(a).output().unwrap().stdout).unwrap();
+    let all = jobs(&[]);
+    let f: Vec<&str> = all.trim_end().split('\t').collect();
+    assert_eq!((f.len(), f[1], f[2], f[4]), (5, "1", "y", "bench vm"), "{all}");
+    assert!(f[0].parse::<u32>().is_ok() && f[3].parse::<u64>().is_ok(), "{all}");
+    assert_eq!(jobs(&["--below", "2"]), all);
+    assert_eq!(jobs(&["--below", "1"]), "");
+    assert_eq!(admit(&base).args(["jobs", "--below", "x"]).output().unwrap().status.code(), Some(2));
     let left = admit::memory_left_mb().unwrap();
     let want = (left - 1_000).to_string();
     let o = admit(&base).args(["run", "--name", "ai answer", "--priority", "2", "--max", &want, "--"]).args(role_args(&me)).env(ROLE, "exit:0").output().unwrap();

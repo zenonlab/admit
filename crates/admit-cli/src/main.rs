@@ -179,6 +179,24 @@ fn status() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `admit jobs [--below P]`: one line per running job, `<pid>\t<priority>\t<yields y|n>\t<age s|->\t<name>`
+/// (a stable form other tools read), only those of priority below P when asked. Exit 0 always.
+fn jobs(args: &[String]) -> ExitCode {
+    let below = match args {
+        [] => u8::MAX,
+        [flag, p] if flag == "--below" => match p.parse::<u8>() {
+            Ok(p) => p,
+            Err(_) => return bad_jobs(),
+        },
+        _ => return bad_jobs(),
+    };
+    for j in admit::running().into_iter().filter(|j| j.priority < below) {
+        let age = j.age_s.map_or("-".to_string(), |a| a.to_string());
+        println!("{}\t{}\t{}\t{age}\t{}", j.pid, j.priority, if j.yields { 'y' } else { 'n' }, j.name);
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -190,9 +208,15 @@ fn main() -> ExitCode {
             }
         },
         Some("status") => status(),
+        Some("jobs") => jobs(&args[1..]),
         _ => {
             eprintln!("usage: admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] -- <program> [args...]\n       admit status");
             ExitCode::from(USAGE)
         }
     }
+}
+
+fn bad_jobs() -> ExitCode {
+    eprintln!("usage: admit jobs [--below P]");
+    ExitCode::from(USAGE)
 }

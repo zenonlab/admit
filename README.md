@@ -46,12 +46,15 @@ Shell, PowerShell or a VM launcher use the SAME door through the `admit` binary 
 ```
 admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] -- <program> [args...]
 admit status
+admit jobs [--below P]
 ```
 
 `run` waits for room (unless `--no-wait`), runs the command under its ceiling and exits with its code; refused
 = exit 4, named on stderr; bad usage = 2. With `--yields`, a more important job's ask stops the command's
 whole tree and admit starts it again once the door lets it back: the caller sees one run. `--no-window`
-(Windows) starts it without a console. `status` prints memory left, the floor and every holder.
+(Windows) starts it without a console. `status` prints memory left, the floor and every holder. `jobs` prints
+one line per running job, `<pid> TAB <priority> TAB <yields y|n> TAB <age s|-> TAB <name>` (a stable form for tools: a
+coding-agent hook names development work left running), only those below priority P with `--below P`.
 
 ## Relay: priority and yield
 `priority` says how much a job matters (0 background work nobody waits for, 1 builds, 2 what the human waits
