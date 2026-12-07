@@ -10,5 +10,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "admit-cli"
+version = "0.1.0"
+dependencies = [
+ "admit",
+]
+
+[[package]]
 name = "admit-decide"
 version = "0.1.0"

@@ -40,6 +40,19 @@ work where the kernel ceiling does not reach (WSL, a VM) applies the same number
 Programs share the count through a ledger (one small file per running job, removed by the next reader
 once its process is gone) and one machine lock held only while deciding (milliseconds).
 
+## From any language: the `admit` program
+Shell, PowerShell or a VM launcher use the SAME door through the `admit` binary (crate `admit-cli`):
+
+```
+admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] -- <program> [args...]
+admit status
+```
+
+`run` waits for room (unless `--no-wait`), runs the command under its ceiling and exits with its code; refused
+= exit 4, named on stderr; bad usage = 2. With `--yields`, a more important job's ask stops the command's
+whole tree and admit starts it again once the door lets it back: the caller sees one run. `--no-window`
+(Windows) starts it without a console. `status` prints memory left, the floor and every holder.
+
 ## Relay: priority and yield
 `priority` says how much a job matters (0 background work nobody waits for, 1 builds, 2 what the human waits
 for, such as a local AI's answer); `yields: true` says its owner restarts it when asked (it loses only time).
