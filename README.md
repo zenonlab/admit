@@ -29,7 +29,8 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 that memory beyond the job's kernel ceiling): counted whole in the addition and the ledger while it runs.
 
 `wsl_unit: Some("<distro>/<unit>")` (Windows) names the systemd unit of a WSL distribution where the job's real
-work runs (a VM started through `wsl.exe`): its use is that unit's cgroup `memory.current`, read at each decision,
+work runs (a VM started through `wsl.exe`, inside `systemd-run --scope --unit=<u>`, named `<u>.scope`: what `wsl.exe` starts
+lives outside every unit otherwise): its use is that unit's cgroup `memory.current`, read at each decision,
 never the few MB of `wsl.exe`. That memory already sits in the WSL pool, out of « memory left »: without it the job
 was counted twice. Names: letters, digits, `._-` only (each one argument to `wsl.exe`, never a shell); unreadable =
 the job counted whole. A separate `<entry>.wsl` file in the ledger, so an older reader counts the job whole.

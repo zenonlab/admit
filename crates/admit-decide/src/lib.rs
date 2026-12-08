@@ -271,9 +271,13 @@ pub fn parse_wsl_unit(s: &str) -> Option<(&str, &str)> {
     (ok(distro) && ok(unit)).then_some((distro, unit))
 }
 
-/// The unit's cgroup file read in the distribution (cgroup v2, systemd's system slice).
+/// The unit's cgroup file read in the distribution (cgroup v2, systemd's system slice). A name ending in
+/// `.scope` or `.service` is taken as is, any other gets `.service`. ⚠️ A program `wsl.exe` starts from Windows
+/// lives OUTSIDE every unit (cgroup `/non-systemd`, measured 08/12/2026: QEMU 1.3 GB there, its service 2 MB):
+/// the caller runs it in a scope (`systemd-run --scope --unit=<name>`) and names `<name>.scope`.
 pub fn wsl_unit_cgroup_file(unit: &str) -> String {
-    format!("/sys/fs/cgroup/system.slice/{unit}.service/memory.current")
+    let unit = if unit.ends_with(".scope") || unit.ends_with(".service") { unit.to_string() } else { format!("{unit}.service") };
+    format!("/sys/fs/cgroup/system.slice/{unit}/memory.current")
 }
 
 /// `memory.current` (bytes) to MB, rounded UP (the safe direction: more used = less « may still take » is
@@ -304,6 +308,8 @@ mod wsl_unit_tests {
         assert_eq!(cgroup_bytes_to_mb("max"), None);
         assert_eq!(cgroup_bytes_to_mb(""), None);
         assert_eq!(wsl_unit_cgroup_file("arch-apercu"), "/sys/fs/cgroup/system.slice/arch-apercu.service/memory.current");
+        assert_eq!(wsl_unit_cgroup_file("vm.service"), "/sys/fs/cgroup/system.slice/vm.service/memory.current");
+        assert_eq!(wsl_unit_cgroup_file("arch-apercu-vm.scope"), "/sys/fs/cgroup/system.slice/arch-apercu-vm.scope/memory.current");
     }
 }
 
