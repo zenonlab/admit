@@ -287,9 +287,64 @@ pub fn cgroup_bytes_to_mb(text: &str) -> Option<u64> {
     Some(b.div_ceil(1024 * 1024))
 }
 
+/// The reads one decision makes: ONE per distribution, whatever the number of jobs, each listing its units once
+/// (first-seen order). 🛑 NEVER one read per job: each read is a `wsl.exe` start (~0.2 s) under the MACHINE lock,
+/// so N jobs would hold every door N times longer (the cost must grow with the distributions, never the jobs).
+pub fn wsl_reads<'a>(units: &[(&'a str, &'a str)]) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for &(distro, unit) in units {
+        match out.iter_mut().find(|(d, _)| *d == distro) {
+            Some((_, us)) if !us.contains(&unit) => us.push(unit),
+            Some(_) => {}
+            None => out.push((distro, vec![unit])),
+        }
+    }
+    out
+}
+
+/// `head -v -n 1 <file>...` output to (file, MB): each file's block is `==> <file> <==` then its first line. A file
+/// that could not be read prints no block (its unit is then absent = counted whole); a value that is no integer is
+/// skipped the same way. Never positional: a missing file can never shift a value onto another unit.
+pub fn parse_head_blocks(text: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut file: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(f) = line.strip_prefix("==> ").and_then(|l| l.strip_suffix(" <==")) {
+            file = Some(f);
+        } else if let Some(f) = file.take() {
+            if let Some(mb) = cgroup_bytes_to_mb(line) {
+                out.push((f.to_string(), mb));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod wsl_unit_tests {
     use super::*;
+
+    #[test]
+    fn one_read_per_distribution_whatever_the_number_of_jobs() {
+        let mut units = Vec::new();
+        for i in 0..10 {
+            units.push((if i % 2 == 0 { "arch" } else { "ubuntu" }, ["a", "b", "c", "d", "e"][i / 2]));
+        }
+        units.push(("arch", "a"));
+        let reads = wsl_reads(&units);
+        assert_eq!(reads.len(), 2, "10 jobs on 2 distributions must cost 2 reads: {reads:?}");
+        assert_eq!(reads[0], ("arch", vec!["a", "b", "c", "d", "e"]));
+        assert_eq!(reads[1].1.len(), 5);
+        assert!(wsl_reads(&[]).is_empty());
+    }
+
+    #[test]
+    fn head_blocks_never_shift_a_value() {
+        let t = "==> /f/a <==\n2097152\n\n==> /f/c <==\n1048577\n";
+        assert_eq!(parse_head_blocks(t), vec![("/f/a".to_string(), 2), ("/f/c".to_string(), 2)]);
+        assert_eq!(parse_head_blocks("==> /f/a <==\nmax\n==> /f/b <==\n0\n"), vec![("/f/b".to_string(), 0)]);
+        assert!(parse_head_blocks("2097152\n").is_empty(), "a value without its file is never taken");
+    }
 
     #[test]
     fn a_wsl_unit_names_only_plain_names() {

@@ -21,9 +21,13 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 
 | | memory left | hard ceiling | waiting for room |
 | --- | --- | --- | --- |
-| Windows | min(commit left, RAM available) | job object `JobMemoryLimit`, kill on close | `WaitForMultipleObjects` on the holders |
-| Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + `poll` |
-| macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` |
+| Windows | min(commit left, RAM available) | job object `JobMemoryLimit`, kill on close | `WaitForMultipleObjects` on the holders + `FindFirstChangeNotification` on the ledger |
+| Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + inotify in one `poll` |
+| macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` + `EVFILT_VNODE` on the ledger |
+
+A waiting request wakes when a holder ends OR the ledger changes (a claim gone: the more important request started
+or gave up), watched from under the machine lock so no change is missed; never a timer. A claim alone, with no job
+running, is waited for, never refused at once.
 
 `beside_mb` is memory the job takes OUTSIDE its processes (files it writes to a RAM disk, whose driver holds
 that memory beyond the job's kernel ceiling): counted whole in the addition and the ledger while it runs.

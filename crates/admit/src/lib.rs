@@ -259,6 +259,13 @@ pub fn memory_left_mb() -> Option<u64> {
     os::memory_left_mb()
 }
 
+/// This process's ledger identity (`<pid>-<start>`), the prefix of its entries and claims. For tests that stage
+/// a ledger state no public call reaches alone (a claim with no job to wait for); never needed by a program.
+#[doc(hidden)]
+pub fn ledger_identity() -> String {
+    me()
+}
+
 /// Everything that may still grow right now: running jobs of the ledger and reserved processes present.
 pub fn holders(settings: &Settings) -> Vec<Held> {
     held_from(&live_entries(&ledger_dir()), settings)
@@ -292,12 +299,24 @@ pub fn running() -> Vec<Running> {
 /// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
 fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> Vec<Held> {
     let mut held = Vec::new();
-    for (path, pid, entry) in entries {
+    // Jobs whose memory lives in a WSL unit: ALL read first, ONE wsl.exe per distribution (admit_decide::wsl_reads).
+    let marks: Vec<Option<String>> = entries.iter().map(|(path, _, _)| fs::read_to_string(wsl_mark(path)).ok()).collect();
+    let units: Vec<Option<(&str, &str)>> = marks.iter().map(|m| m.as_deref().and_then(admit_decide::parse_wsl_unit)).collect();
+    let wanted: Vec<(&str, &str)> = units.iter().flatten().copied().collect();
+    let mut measured: Vec<((String, String), u64)> = Vec::new();
+    for (distro, us) in admit_decide::wsl_reads(&wanted) {
+        for (file, mb) in os::wsl_units_used_mb(distro, &us) {
+            if let Some(u) = us.iter().find(|u| admit_decide::wsl_unit_cgroup_file(u) == file) {
+                measured.push(((distro.to_string(), u.to_string()), mb));
+            }
+        }
+    }
+    for ((_, pid, entry), unit) in entries.iter().zip(&units) {
         let pid = *pid;
         // Its beside part is held whole: nothing tells how much of it the job already wrote.
         // A job whose memory lives in a WSL unit: that unit's cgroup memory (unreadable = None = counted whole).
-        let used = match fs::read_to_string(wsl_mark(path)).ok().as_deref().and_then(admit_decide::parse_wsl_unit) {
-            Some((distro, unit)) => os::wsl_unit_used_mb(distro, unit),
+        let used = match unit {
+            Some((d, u)) => measured.iter().find(|((md, mu), _)| md == d && mu == u).map(|(_, mb)| *mb),
             None => os::job_used_mb(pid, entry.key.as_deref()),
         };
         held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb.saturating_add(entry.beside_mb), used_mb: used });
@@ -346,7 +365,10 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         let mut held = held_from(&entries, &settings);
         // The room more important waiting requests were promised is held too: a job that gave way, or a
         // newcomer, never takes it first.
-        held.extend(admit_decide::claims_above(req.priority, &live_claims(&dir, claim.0.as_deref())));
+        let above = admit_decide::claims_above(req.priority, &live_claims(&dir, claim.0.as_deref()));
+        // A more important request waits: its claim goes when it starts or gives up, a change worth waiting for.
+        let claimed = !above.is_empty();
+        held.extend(above);
         let left = memory_left_mb();
         // The beside part is fixed: what is left for the ceiling is the room minus it.
         let room = left.map(|l| l.saturating_sub(req.beside_mb));
@@ -384,7 +406,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
             }
             Err(refusal) => {
                 let waitable: Vec<u32> = entries.iter().map(|(_, pid, _)| *pid).collect();
-                if !req.wait || waitable.is_empty() {
+                if !req.wait || (waitable.is_empty() && !claimed) {
                     return Err(Error::Refused(refusal));
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
@@ -401,7 +423,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 if let Some(plan) = admit_decide::yield_plan(left, &held, settings.floor_mb, want, req.priority, &candidates) {
                     for i in plan {
                         let entry = &entries[i].0;
-                        if write_entry(&yield_mark(entry), &format!("{} {}\n", me(), req.name)).is_ok() && !asked.contains(entry) {
+                        // 🛑 Written ONCE per job: every ledger write wakes every waiter (LedgerWatch); rewriting it at
+                        // each turn would make two waiters wake each other forever.
+                        if !asked.contains(entry) && write_entry(&yield_mark(entry), &format!("{} {}\n", me(), req.name)).is_ok() {
                             asked.push(entry.clone());
                         }
                     }
@@ -411,9 +435,15 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     write_entry(&p, &admit_decide::claim_line(want, req.priority, req.name)).map_err(|e| Error::Os(format!("claim {}: {e}", p.display())))?;
                     claim.0 = Some(p);
                 }
+                // 🛑 Watched BEFORE the lock is dropped: a claim removed in between is still seen, never missed.
+                let watch = os::LedgerWatch::new(&dir);
+                if watch.is_none() && waitable.is_empty() {
+                    return Err(Error::Refused(refusal));
+                }
                 drop(lock);
-                // Any end re-decides (the kernel wakes us): an asked job, or any other that freed room.
-                os::wait_any_exit(&waitable).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
+                // Any end re-decides (the kernel wakes us): an asked job, any other that freed room, or a ledger
+                // change (a claim gone: the more important request started or gave up).
+                os::wait_any_exit(&waitable, watch.as_ref()).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
             }
         }
     }

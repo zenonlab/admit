@@ -199,5 +199,32 @@ fn door() {
     assert_eq!(who, "ai answer");
     assert!(sneak.contains("ai answer (waiting, priority 2)"), "a less important newcomer took the room promised to a waiting job: {sneak}");
     assert!(again, "the build that gave way did not end well after starting again");
+
+    // 7. A more important request's CLAIM alone, no job running: a waiting request waits for that claim to go
+    //    (the important one started or gave up), never refused at once. 08/12/2026: refused on the macOS CI,
+    //    because only job ends woke a waiter. The ledger change wakes it (kernel watch), never a timer.
+    let ledger = base.join("ledger");
+    let staged = ledger.join(format!("{}.900.want", admit::ledger_identity()));
+    let now = admit::memory_left_mb().unwrap();
+    std::fs::write(&staged, format!("{} ^2n staged important\n", now.saturating_sub(300))).unwrap();
+    let waiter = std::thread::spawn(move || {
+        let me = std::env::current_exe().unwrap();
+        admit::run(&admit::Request { priority: 1, ..req("after claim", 600, true) }, &me, child("eat:1")).map(|mut j| j.wait().unwrap().success())
+    });
+    // The waiter shows it waits by posting its own claim; bounded, a test never hangs.
+    let claims = || std::fs::read_dir(&ledger).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "want")).count();
+    let mut seen = false;
+    for _ in 0..500 {
+        if claims() >= 2 || waiter.is_finished() {
+            seen = claims() >= 2;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::fs::remove_file(&staged).unwrap();
+    match waiter.join().unwrap() {
+        Ok(ok) => assert!(ok && seen, "the waiter never waited behind the claim (seen {seen})"),
+        Err(e) => panic!("a request behind a claim alone was not kept waiting: {e}"),
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

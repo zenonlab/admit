@@ -123,6 +123,8 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(j: HANDLE, p: HANDLE) -> i32;
     fn TerminateProcess(p: HANDLE, code: u32) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn FindFirstChangeNotificationW(path: *const u16, subtree: i32, filter: u32) -> HANDLE;
+    fn FindCloseChangeNotification(h: HANDLE) -> i32;
 }
 
 #[link(name = "pdh")]
@@ -327,21 +329,27 @@ pub fn alive(pid: u32, start: u64) -> bool {
     running && start_time(pid) == Some(start)
 }
 
-/// The memory of a systemd unit in a WSL distribution (`Request::wsl_unit`): its cgroup's `memory.current`,
-/// read by `wsl.exe -d <distro> -u root -e cat <file>` (each name ONE argument, validated by
-/// `admit_decide::parse_wsl_unit`; never a shell). Time declared: wsl.exe answers in about 0.2 s, and a WSL
-/// that does not answer is undecidable from here (alive or frozen) ⇒ 5 s, then `None` = counted whole.
-pub fn wsl_unit_used_mb(distro: &str, unit: &str) -> Option<u64> {
+/// The memory of systemd units of ONE WSL distribution (`Request::wsl_unit`): each cgroup's `memory.current`, all
+/// in ONE `wsl.exe -d <distro> -u root -e head -v -n 1 <file>...` (`admit_decide::wsl_reads` groups them: one start
+/// per distribution, never per job, since this runs under the machine lock). Each name is ONE argument, validated by
+/// `admit_decide::parse_wsl_unit`; never a shell. Blocks parsed by file name (`parse_head_blocks`): a missing file
+/// leaves its unit out (counted whole), never shifts a value. Time declared: wsl.exe answers in about 0.2 s, and a
+/// WSL that does not answer is undecidable from here (alive or frozen) ⇒ 5 s, then nothing = all counted whole.
+pub fn wsl_units_used_mb(distro: &str, units: &[&str]) -> Vec<(String, u64)> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut child = Command::new("wsl.exe")
-        .args(["-d", distro, "-u", "root", "-e", "cat", &admit_decide::wsl_unit_cgroup_file(unit)])
+    let files: Vec<String> = units.iter().map(|u| admit_decide::wsl_unit_cgroup_file(u)).collect();
+    let Ok(mut child) = Command::new("wsl.exe")
+        .args(["-d", distro, "-u", "root", "-e", "head", "-v", "-n", "1"])
+        .args(&files)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .ok()?;
-    let mut out = child.stdout.take()?;
+    else {
+        return Vec::new();
+    };
+    let Some(mut out) = child.stdout.take() else { return Vec::new() };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut s = String::new();
@@ -353,11 +361,12 @@ pub fn wsl_unit_used_mb(distro: &str, unit: &str) -> Option<u64> {
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Vec::new();
         }
     };
-    let ok = child.wait().ok()?.success();
-    ok.then(|| admit_decide::cgroup_bytes_to_mb(&text)).flatten()
+    // A missing file makes head exit non-zero while the others are printed: the blocks decide, not the code.
+    let _ = child.wait();
+    admit_decide::parse_head_blocks(&text)
 }
 
 /// What a ledger job holds: the private commit of every process in its job object (`key` = its name).
@@ -481,13 +490,39 @@ fn resume_threads(pid: u32) {
 }
 
 /// Blocks until one of `pids` exits (the kernel signals the process handle). At most 64 at once (the
-/// documented limit): the first 64 are enough to learn that room came back.
-pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
-    let hs: Vec<Owned> = pids.iter().take(64).filter_map(|p| Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) })).collect();
-    if hs.is_empty() {
+/// The ledger folder watched for a change (an entry or a claim created, removed, renamed). 🛑 MUST be created
+/// UNDER the machine lock, after this request's own writes and before the lock is dropped: a change made between
+/// the decision and the wait is then still seen (registered first, signalled later), never missed.
+pub struct LedgerWatch(HANDLE);
+impl LedgerWatch {
+    pub fn new(dir: &Path) -> Option<LedgerWatch> {
+        const FILE_NAME: u32 = 0x1;
+        let w = wide(dir.as_os_str());
+        // SAFETY: a NUL-terminated path; the handle is closed by FindCloseChangeNotification in Drop.
+        let h = unsafe { FindFirstChangeNotificationW(w.as_ptr(), 0, FILE_NAME) };
+        (!h.is_null() && h != INVALID).then_some(LedgerWatch(h))
+    }
+}
+impl Drop for LedgerWatch {
+    fn drop(&mut self) {
+        // SAFETY: a change handle this module opened, closed exactly once by its own call.
+        unsafe { FindCloseChangeNotification(self.0) };
+    }
+}
+
+/// Blocks until one of `pids` exits OR the ledger changes (`watch`): a waiting request is woken both by a job's
+/// end and by a claim that goes away (the more important request started or gave up), the kernel wakes us
+/// (WaitForMultipleObjects), never a timer. 08/12/2026: with only a claim in the way and no job to wait for, the
+/// request was REFUSED at once instead of waiting (relay test red on macOS). Nothing to wait for = Ok (re-decide).
+pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), String> {
+    let hs: Vec<Owned> = pids.iter().take(63).filter_map(|p| Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) })).collect();
+    let mut raw: Vec<HANDLE> = hs.iter().map(|h| h.0).collect();
+    if let Some(w) = watch {
+        raw.push(w.0);
+    }
+    if raw.is_empty() {
         return Ok(());
     }
-    let raw: Vec<HANDLE> = hs.iter().map(|h| h.0).collect();
     // SAFETY: live handles, count given.
     let r = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, INFINITE) };
     if r < raw.len() as u32 { Ok(()) } else { Err(io::Error::last_os_error().to_string()) }

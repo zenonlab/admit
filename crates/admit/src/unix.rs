@@ -86,8 +86,8 @@ mod mac {
 /// Resident MB of every process named `name` (Linux `/proc/<pid>/comm`). macOS: a present process cannot
 /// be found by name without private interfaces: a reserve there counts whole (one `None`).
 /// A WSL unit is a Windows-side notion (`Request::wsl_unit`, refused by `run` here): never measured.
-pub fn wsl_unit_used_mb(_distro: &str, _unit: &str) -> Option<u64> {
-    None
+pub fn wsl_units_used_mb(_distro: &str, _units: &[&str]) -> Vec<(String, u64)> {
+    Vec::new()
 }
 
 pub fn processes_named(name: &str) -> Vec<Option<u64>> {
@@ -226,8 +226,106 @@ pub fn spawn(mut cmd: Command, plan: Plan, _req: &crate::Request) -> Result<(Chi
     Ok((child, Kernel, plan.0.unwrap_or_default(), ceiling))
 }
 
-/// Blocks until one of `pids` exits: Linux pidfd_open + poll (the kernel wakes us), macOS kqueue NOTE_EXIT.
-pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
+/// The ledger folder watched for a change (an entry or a claim created, removed, renamed). 🛑 MUST be created
+/// UNDER the machine lock, after this request's own writes and before the lock is dropped: a change made between
+/// the decision and the wait is then still seen (registered first, signalled later), never missed.
+/// Linux: an inotify descriptor; macOS: a kqueue that already holds the folder's EVFILT_VNODE (the process
+/// events are added to that same queue at wait time, so the folder change queued meanwhile is kept).
+pub struct LedgerWatch(c_int, #[allow(dead_code)] c_int);
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn inotify_init1(flags: c_int) -> c_int;
+    fn inotify_add_watch(fd: c_int, path: *const std::ffi::c_char, mask: u32) -> c_int;
+}
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct KEvent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: *mut c_void,
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn kqueue() -> c_int;
+    fn kevent(kq: c_int, changes: *const KEvent, nchanges: c_int, events: *mut KEvent, nevents: c_int, timeout: *const c_void) -> c_int;
+    fn open(path: *const std::ffi::c_char, flags: c_int, ...) -> c_int;
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe extern "C" {
+    fn close(fd: c_int) -> c_int;
+}
+impl LedgerWatch {
+    pub fn new(dir: &Path) -> Option<LedgerWatch> {
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+        #[cfg(target_os = "linux")]
+        {
+            const IN_CLOEXEC: c_int = 0o2_000_000;
+            // IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE: every way an entry or a claim comes or goes.
+            const MASK: u32 = 0x40 | 0x80 | 0x100 | 0x200;
+            // SAFETY: a descriptor we own (closed in Drop); a NUL-terminated path.
+            let fd = unsafe { inotify_init1(IN_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            if unsafe { inotify_add_watch(fd, c.as_ptr(), MASK) } < 0 {
+                unsafe { close(fd) };
+                return None;
+            }
+            Some(LedgerWatch(fd, -1))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            const O_EVTONLY: c_int = 0x8000;
+            const O_CLOEXEC: c_int = 0x0100_0000;
+            const EVFILT_VNODE: i16 = -4;
+            const EV_ADD: u16 = 1;
+            const EV_CLEAR: u16 = 0x20;
+            const NOTE_WRITE: u32 = 0x2;
+            // SAFETY: two descriptors we own (closed in Drop); the change list is a local of the count given.
+            let dfd = unsafe { open(c.as_ptr(), O_EVTONLY | O_CLOEXEC) };
+            if dfd < 0 {
+                return None;
+            }
+            let kq = unsafe { kqueue() };
+            if kq < 0 {
+                unsafe { close(dfd) };
+                return None;
+            }
+            let ch = KEvent { ident: dfd as usize, filter: EVFILT_VNODE, flags: EV_ADD | EV_CLEAR, fflags: NOTE_WRITE, data: 0, udata: std::ptr::null_mut() };
+            if unsafe { kevent(kq, &ch, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+                unsafe { close(kq) };
+                unsafe { close(dfd) };
+                return None;
+            }
+            Some(LedgerWatch(kq, dfd))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = c;
+            None
+        }
+    }
+}
+impl Drop for LedgerWatch {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for fd in [self.0, self.1] {
+            if fd >= 0 {
+                // SAFETY: descriptors this module opened, closed exactly once.
+                unsafe { close(fd) };
+            }
+        }
+    }
+}
+
+/// Blocks until one of `pids` exits OR the ledger changes (`watch`): Linux pidfd_open + inotify in one poll,
+/// macOS kqueue NOTE_EXIT + EVFILT_VNODE; the kernel wakes us, never a timer. 08/12/2026: with only a claim in
+/// the way and no job to wait for, the request was REFUSED at once instead of waiting (relay test red on macOS).
+/// Nothing to wait for = Ok (the caller re-decides).
+pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         #[repr(C)]
@@ -239,7 +337,6 @@ pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
         unsafe extern "C" {
             fn syscall(n: i64, ...) -> i64;
             fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
-            fn close(fd: c_int) -> c_int;
         }
         const PIDFD_OPEN: i64 = 434;
         // SAFETY: pidfd_open takes (pid, flags) and returns a descriptor we close below.
@@ -247,51 +344,51 @@ pub fn wait_any_exit(pids: &[u32]) -> Result<(), String> {
             let fd = unsafe { syscall(PIDFD_OPEN, *p as c_int, 0 as c_int) };
             (fd >= 0).then_some(PollFd { fd: fd as c_int, events: 1, revents: 0 })
         }).collect();
+        let owned = fds.len();
+        if let Some(w) = watch {
+            fds.push(PollFd { fd: w.0, events: 1, revents: 0 });
+        }
         if fds.is_empty() {
             return Ok(());
         }
         // SAFETY: a local array of `len` entries.
         let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, -1) };
         let err = io::Error::last_os_error();
-        for f in &fds {
+        for f in &fds[..owned] {
             unsafe { close(f.fd) };
         }
         if r < 0 { Err(err.to_string()) } else { Ok(()) }
     }
     #[cfg(target_os = "macos")]
     {
-        #[repr(C)]
-        struct KEvent {
-            ident: usize,
-            filter: i16,
-            flags: u16,
-            fflags: u32,
-            data: isize,
-            udata: *mut c_void,
-        }
-        unsafe extern "C" {
-            fn kqueue() -> c_int;
-            fn kevent(kq: c_int, changes: *const KEvent, nchanges: c_int, events: *mut KEvent, nevents: c_int, timeout: *const c_void) -> c_int;
-            fn close(fd: c_int) -> c_int;
-        }
         const EVFILT_PROC: i16 = -5;
         const EV_ADD: u16 = 1;
         const NOTE_EXIT: u32 = 0x8000_0000;
-        // SAFETY: kqueue descriptor closed below; change and event lists are locals of the counts given.
-        let kq = unsafe { kqueue() };
+        // The watch's queue already holds the folder event; else a queue of our own, closed below.
+        // SAFETY: descriptors closed below or by the watch; change and event lists are locals of the counts given.
+        let (kq, own) = match watch {
+            Some(w) => (w.0, false),
+            None => (unsafe { kqueue() }, true),
+        };
         if kq < 0 {
             return Err(io::Error::last_os_error().to_string());
         }
-        let ch: Vec<KEvent> = pids.iter().map(|p| KEvent { ident: *p as usize, filter: EVFILT_PROC, flags: EV_ADD, fflags: NOTE_EXIT, data: 0, udata: std::ptr::null_mut() }).collect();
+        if pids.is_empty() && own {
+            unsafe { close(kq) };
+            return Ok(());
+        }
+        let ch: Vec<KEvent> = pids.iter().map(|p| KEvent { ident: *p as usize, filter: EVFILT_PROC, flags: EV_ADD | 0x10, fflags: NOTE_EXIT, data: 0, udata: std::ptr::null_mut() }).collect();
         let mut out = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
         let r = unsafe { kevent(kq, ch.as_ptr(), ch.len() as c_int, &mut out, 1, std::ptr::null()) };
         let err = io::Error::last_os_error();
-        unsafe { close(kq) };
+        if own {
+            unsafe { close(kq) };
+        }
         if r < 0 { Err(err.to_string()) } else { Ok(()) }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = pids;
+        let _ = (pids, watch);
         Err("waiting for room is not supported on this OS".into())
     }
 }
