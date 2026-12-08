@@ -42,7 +42,7 @@ fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
 }
 
 fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
-    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false }
+    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false, wsl_unit: None }
 }
 
 #[test]
@@ -93,6 +93,29 @@ fn door() {
     drop(beside.child().stdin.take());
     assert!(beside.wait().unwrap().success());
     drop(beside);
+    // 2c. A job whose memory lives in a WSL unit (Windows): its use is that unit's, read at each decision, never
+    //     its own process's; unreadable (no such distribution) = counted WHOLE, never its few MB. Its mark
+    //     leaves with it. A bad name is refused before anything starts; elsewhere the option is refused.
+    let wsl = |u: &'static str| admit::Request { wsl_unit: Some(u), ..req("wsl", 64, false) };
+    if cfg!(windows) {
+        assert!(matches!(admit::run(&wsl("d/u;x"), &me, child("eat:1")), Err(admit::Error::Os(_))), "a bad wsl unit name started");
+        let mut w = admit::run(&wsl("admit-no-such-distro/unit"), &me, |c| {
+            child("hold")(c);
+            c.stdin(Stdio::piped());
+        })
+        .expect("wsl job admitted");
+        let marks = || std::fs::read_dir(base.join("ledger")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "wsl")).count();
+        assert_eq!(marks(), 1, "wsl mark not written");
+        let held = admit::holders(&admit::settings().unwrap());
+        let h = held.iter().find(|h| h.name.starts_with("wsl")).expect("wsl job held");
+        assert_eq!(h.used_mb, None, "an unreadable wsl unit must be counted whole, not by its own process: {h:?}");
+        drop(w.child().stdin.take());
+        assert!(w.wait().unwrap().success());
+        drop(w);
+        assert_eq!(marks(), 0, "wsl mark left after the job");
+    } else {
+        assert!(matches!(admit::run(&wsl("d/u"), &me, child("eat:1")), Err(admit::Error::Os(_))), "a wsl unit accepted off Windows");
+    }
     let now = admit::memory_left_mb().unwrap();
     match admit::run(&req("squeezed", now.saturating_sub(1_000), false), &me, child("eat:1")) {
         Err(admit::Error::Refused(r)) => assert!(r.to_string().contains("holder"), "{r}"),

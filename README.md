@@ -7,7 +7,7 @@ memory cannot prevent it: a build commits gigabytes between two looks. An additi
 calls `admit::run` instead of `Command::spawn`:
 
 ```rust
-let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 1, yields: true };
+let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 1, yields: true, wsl_unit: None };
 let mut job = admit::run(&req, "cargo", |c| { c.args(["build", "--release"]); })?;
 let status = job.wait()?;
 ```
@@ -28,6 +28,12 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 `beside_mb` is memory the job takes OUTSIDE its processes (files it writes to a RAM disk, whose driver holds
 that memory beyond the job's kernel ceiling): counted whole in the addition and the ledger while it runs.
 
+`wsl_unit: Some("<distro>/<unit>")` (Windows) names the systemd unit of a WSL distribution where the job's real
+work runs (a VM started through `wsl.exe`): its use is that unit's cgroup `memory.current`, read at each decision,
+never the few MB of `wsl.exe`. That memory already sits in the WSL pool, out of « memory left »: without it the job
+was counted twice. Names: letters, digits, `._-` only (each one argument to `wsl.exe`, never a shell); unreadable =
+the job counted whole. A separate `<entry>.wsl` file in the ledger, so an older reader counts the job whole.
+
 `min_mb: Some(n)` asks for whatever fits between `n` and `max_mb`, decided under the lock (`job.hold().max_mb()`
 says what it got). `job.hold().hit_ceiling()` says whether the job reached its ceiling (Windows: the kernel's peak counts the
 refused commit, readable after the exit; Linux: `memory.events`, readable while it runs), so a caller can
@@ -44,7 +50,7 @@ once its process is gone) and one machine lock held only while deciding (millise
 Shell, PowerShell or a VM launcher use the SAME door through the `admit` binary (crate `admit-cli`):
 
 ```
-admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] -- <program> [args...]
+admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit D/U] -- <program> [args...]
 admit status
 admit jobs [--below P]
 ```
@@ -52,7 +58,7 @@ admit jobs [--below P]
 `run` waits for room (unless `--no-wait`), runs the command under its ceiling and exits with its code; refused
 = exit 4, named on stderr; bad usage = 2. With `--yields`, a more important job's ask stops the command's
 whole tree and admit starts it again once the door lets it back: the caller sees one run. `--no-window`
-(Windows) starts it without a console. `status` prints memory left, the floor and every holder. `jobs` prints
+(Windows) starts it without a console. `--wsl-unit <distro>/<unit>`: see `wsl_unit` above. `status` prints memory left, the floor and every holder. `jobs` prints
 one line per running job, `<pid> TAB <priority> TAB <yields y|n> TAB <age s|-> TAB <name>` (a stable form for tools: a
 coding-agent hook names development work left running), only those below priority P with `--below P`.
 

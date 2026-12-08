@@ -85,6 +85,11 @@ mod mac {
 
 /// Resident MB of every process named `name` (Linux `/proc/<pid>/comm`). macOS: a present process cannot
 /// be found by name without private interfaces: a reserve there counts whole (one `None`).
+/// A WSL unit is a Windows-side notion (`Request::wsl_unit`, refused by `run` here): never measured.
+pub fn wsl_unit_used_mb(_distro: &str, _unit: &str) -> Option<u64> {
+    None
+}
+
 pub fn processes_named(name: &str) -> Vec<Option<u64>> {
     if cfg!(target_os = "macos") {
         return vec![None];

@@ -82,6 +82,12 @@ pub struct Request<'a> {
     /// Windows only: creation flags the caller wants (e.g. BELOW_NORMAL_PRIORITY_CLASS); admit adds
     /// CREATE_SUSPENDED itself (the job is placed under its ceiling before its first instruction).
     pub windows_creation_flags: u32,
+    /// Windows only: `Some("<distro>/<unit>")` when the job's real work runs in that systemd unit of a WSL
+    /// distribution (e.g. a VM started through `wsl.exe`). Its use is then that unit's cgroup memory, read at
+    /// each decision (`admit_decide::parse_wsl_unit`), never the few MB of `wsl.exe`: that memory is already
+    /// out of « memory left » (the WSL pool), so counting the job as « may still take » all of it counted it
+    /// twice. Unreadable = counted whole (the safe direction). Elsewhere = refused by `run`.
+    pub wsl_unit: Option<&'a str>,
 }
 
 /// A running job. Keep it while the child runs: dropping it ends the job's whole process tree on Windows
@@ -139,7 +145,14 @@ impl Drop for Hold {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.entry);
         let _ = fs::remove_file(yield_mark(&self.entry));
+        let _ = fs::remove_file(wsl_mark(&self.entry));
     }
+}
+
+/// `<entry>.wsl`: the WSL unit a job's memory lives in (`Request::wsl_unit`). A separate file, so a reader
+/// built before it skips it (its name is no ledger name) and counts the job whole, as before: never a misread.
+fn wsl_mark(entry: &Path) -> PathBuf {
+    entry.with_extension("wsl")
 }
 
 /// The file through which a waiting job asks a running one to give way: `<entry>.yield`, holding the asker's
@@ -279,10 +292,14 @@ pub fn running() -> Vec<Running> {
 /// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
 fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> Vec<Held> {
     let mut held = Vec::new();
-    for (_, pid, entry) in entries {
+    for (path, pid, entry) in entries {
         let pid = *pid;
         // Its beside part is held whole: nothing tells how much of it the job already wrote.
-        let used = os::job_used_mb(pid, entry.key.as_deref());
+        // A job whose memory lives in a WSL unit: that unit's cgroup memory (unreadable = None = counted whole).
+        let used = match fs::read_to_string(wsl_mark(path)).ok().as_deref().and_then(admit_decide::parse_wsl_unit) {
+            Some((distro, unit)) => os::wsl_unit_used_mb(distro, unit),
+            None => os::job_used_mb(pid, entry.key.as_deref()),
+        };
         held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb.saturating_add(entry.beside_mb), used_mb: used });
     }
     for (name, cap) in &settings.reserves {
@@ -308,6 +325,14 @@ pub fn check(max_mb: u64) -> Result<(), Error> {
 /// ⚠️ `configure` MUST NOT set Windows creation flags (use `req.windows_creation_flags`): admit needs
 /// CREATE_SUSPENDED to place the child in its job before it runs.
 pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mut Command)) -> Result<Job, Error> {
+    if let Some(u) = req.wsl_unit {
+        if !cfg!(windows) {
+            return Err(Error::Os(format!("wsl unit {u}: only for a job started from Windows (elsewhere its own ceiling already counts it)")));
+        }
+        if admit_decide::parse_wsl_unit(u).is_none() {
+            return Err(Error::Os(format!("wsl unit « {u} »: expected <distro>/<unit>, letters, digits, « . _ - » only")));
+        }
+    }
     let settings = settings()?;
     let dir = ledger_dir();
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
@@ -341,6 +366,12 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 if let Err(e) = write_entry(&entry, &line) {
                     drop(kernel);
                     return Err(Error::Os(format!("ledger entry {}: {e}", entry.display())));
+                }
+                // AFTER the entry: a reader in between counts the job whole (safe), never a mark without entry.
+                if let Some(u) = req.wsl_unit {
+                    // Plain write (never write_entry: its `.tmp` would share a name with the entry's). A torn read
+                    // fails to parse = counted whole, the safe direction.
+                    let _ = fs::write(wsl_mark(&entry), u);
                 }
                 // Room came without them: the jobs still asked keep running.
                 for m in asked.iter().map(|e| yield_mark(e)) {
@@ -420,12 +451,18 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
     for e in rd.flatten() {
         let path = e.path();
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else { continue };
+        // A wsl mark left by a dead job whose entry an older reader removed: removed with it.
+        if file.ends_with(".wsl") && !path.with_extension("").exists() {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         let Some((pid, start)) = admit_decide::parse_ledger_name(file) else { continue };
         let entry = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_ledger_line(&t));
         match entry {
             Some(entry) if os::alive(pid, start) => out.push((path, pid, entry)),
             _ => {
                 let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(wsl_mark(&path));
             }
         }
     }

@@ -258,6 +258,55 @@ pub fn yield_plan(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u
     None
 }
 
+/// `<distro>/<unit>` of a job whose memory lives in a systemd unit of a WSL distribution (Windows): its
+/// processes are not Windows processes, so their memory sits in the WSL VM's pool (`vmmemWSL`), already out of
+/// « memory left », while the job seen from Windows (`wsl.exe`) holds a few MB. Without this, the door counts
+/// that memory twice (once used in the pool, once « may still take » for the job).
+/// 🛑 Both names are read back from the shared ledger and passed to `wsl.exe` as ONE argument each (never a
+/// shell): only `[A-Za-z0-9._-]`, never empty, never `.`/`..`; anything else = `None` (refused by `run`,
+/// counted whole by a reader). NEVER widen this set: the ledger folder is writable by every user.
+pub fn parse_wsl_unit(s: &str) -> Option<(&str, &str)> {
+    let (distro, unit) = s.trim_end().split_once('/')?;
+    let ok = |n: &str| !n.is_empty() && n != "." && n != ".." && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    (ok(distro) && ok(unit)).then_some((distro, unit))
+}
+
+/// The unit's cgroup file read in the distribution (cgroup v2, systemd's system slice).
+pub fn wsl_unit_cgroup_file(unit: &str) -> String {
+    format!("/sys/fs/cgroup/system.slice/{unit}.service/memory.current")
+}
+
+/// `memory.current` (bytes) to MB, rounded UP (the safe direction: more used = less « may still take » is
+/// wrong only if rounded down). Anything but one integer = `None` (the job is then counted whole).
+pub fn cgroup_bytes_to_mb(text: &str) -> Option<u64> {
+    let b: u64 = text.trim().parse().ok()?;
+    Some(b.div_ceil(1024 * 1024))
+}
+
+#[cfg(test)]
+mod wsl_unit_tests {
+    use super::*;
+
+    #[test]
+    fn a_wsl_unit_names_only_plain_names() {
+        assert_eq!(parse_wsl_unit("archlinux/arch-apercu\n"), Some(("archlinux", "arch-apercu")));
+        assert_eq!(parse_wsl_unit("Ubuntu-24.04/qemu_vm.1"), Some(("Ubuntu-24.04", "qemu_vm.1")));
+        for bad in ["archlinux", "/u", "d/", "d/u/v", "d/u v", "d/../x", "d/..", "./u", "d/u;rm", "d/$(x)", "d/u\\x", "d\"/u"] {
+            assert_eq!(parse_wsl_unit(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn cgroup_memory_is_rounded_up() {
+        assert_eq!(cgroup_bytes_to_mb("2371584\n"), Some(3));
+        assert_eq!(cgroup_bytes_to_mb("1048576"), Some(1));
+        assert_eq!(cgroup_bytes_to_mb("0"), Some(0));
+        assert_eq!(cgroup_bytes_to_mb("max"), None);
+        assert_eq!(cgroup_bytes_to_mb(""), None);
+        assert_eq!(wsl_unit_cgroup_file("arch-apercu"), "/sys/fs/cgroup/system.slice/arch-apercu.service/memory.current");
+    }
+}
+
 #[cfg(test)]
 mod fit_tests {
     use super::*;

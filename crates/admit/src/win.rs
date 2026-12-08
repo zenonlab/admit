@@ -327,6 +327,39 @@ pub fn alive(pid: u32, start: u64) -> bool {
     running && start_time(pid) == Some(start)
 }
 
+/// The memory of a systemd unit in a WSL distribution (`Request::wsl_unit`): its cgroup's `memory.current`,
+/// read by `wsl.exe -d <distro> -u root -e cat <file>` (each name ONE argument, validated by
+/// `admit_decide::parse_wsl_unit`; never a shell). Time declared: wsl.exe answers in about 0.2 s, and a WSL
+/// that does not answer is undecidable from here (alive or frozen) ⇒ 5 s, then `None` = counted whole.
+pub fn wsl_unit_used_mb(distro: &str, unit: &str) -> Option<u64> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = Command::new("wsl.exe")
+        .args(["-d", distro, "-u", "root", "-e", "cat", &admit_decide::wsl_unit_cgroup_file(unit)])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = io::Read::read_to_string(&mut out, &mut s);
+        let _ = tx.send(s);
+    });
+    let text = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
+    let ok = child.wait().ok()?.success();
+    ok.then(|| admit_decide::cgroup_bytes_to_mb(&text)).flatten()
+}
+
 /// What a ledger job holds: the private commit of every process in its job object (`key` = its name).
 pub fn job_used_mb(_pid: u32, key: Option<&str>) -> Option<u64> {
     let name = wide(OsStr::new(key?));

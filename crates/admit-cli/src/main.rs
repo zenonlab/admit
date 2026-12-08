@@ -2,7 +2,7 @@
 //! as the library: same ledger, same lock, same addition, same kernel ceiling, same relay.
 //!
 //!   admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait]
-//!             [--no-window] -- <program> [args...]
+//!             [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]
 //!   admit status
 //!
 //! `run` waits for room (unless --no-wait), runs the command under its ceiling and exits with its code.
@@ -30,12 +30,13 @@ struct Args {
     yields: bool,
     wait: bool,
     no_window: bool,
+    wsl_unit: Option<String>,
     program: String,
     rest: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, program: String::new(), rest: Vec::new() };
+    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, program: String::new(), rest: Vec::new() };
     let mut max = None;
     let mut i = 0;
     let num = |v: Option<&String>, k: &str| -> Result<u64, String> { v.ok_or(format!("{k} needs a number"))?.parse().map_err(|_| format!("{k} needs a number of MB")) };
@@ -71,6 +72,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--yields" => a.yields = true,
             "--no-wait" => a.wait = false,
             "--no-window" => a.no_window = true,
+            "--wsl-unit" => {
+                a.wsl_unit = Some(args.get(i + 1).ok_or("--wsl-unit needs <distro>/<unit>")?.clone());
+                i += 1;
+            }
             o => return Err(format!("unknown option {o}")),
         }
         i += 1;
@@ -107,6 +112,7 @@ fn run(a: &Args) -> ExitCode {
         priority: a.priority,
         yields: a.yields,
         windows_creation_flags: if a.no_window { 0x0800_0000 } else { 0 },
+        wsl_unit: a.wsl_unit.as_deref(),
     };
     loop {
         let job = admit::run(&req, &a.program, |c| {
@@ -210,7 +216,7 @@ fn main() -> ExitCode {
         Some("status") => status(),
         Some("jobs") => jobs(&args[1..]),
         _ => {
-            eprintln!("usage: admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] -- <program> [args...]\n       admit status");
+            eprintln!("usage: admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]\n       admit status");
             ExitCode::from(USAGE)
         }
     }
