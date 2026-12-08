@@ -90,23 +90,30 @@ pub struct Settings {
     /// Processes that grow outside admit up to a cap the kernel enforces: (process name, cap MB).
     /// Example: a VM capped by its hypervisor, a RAM disk capped by its size.
     pub reserves: Vec<(String, u64)>,
+    /// Ceiling of a LEARNED job's first run (`admit run --learn`, nothing measured yet), MB.
+    pub learn_first_mb: u64,
 }
 
 /// The floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
 pub const DEFAULT_FLOOR_MB: u64 = 3072;
 
+/// A learned job's first ceiling when the machine file says nothing: 2 GB, enough for most renders and
+/// builds; a job that needs more hits it once and learns (`learned_after`).
+pub const DEFAULT_LEARN_FIRST_MB: u64 = 2048;
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { floor_mb: DEFAULT_FLOOR_MB, reserves: Vec::new() }
+        Settings { floor_mb: DEFAULT_FLOOR_MB, reserves: Vec::new(), learn_first_mb: DEFAULT_LEARN_FIRST_MB }
     }
 }
 
-/// Parses the machine file. Lines: `floor-mb <MB>` (once), `reserve <process name> <cap MB>` (any number),
+/// Parses the machine file. Lines: `floor-mb <MB>` (once), `learn-first-mb <MB>` (once), `reserve <process name> <cap MB>` (any number),
 /// `#` comments, blank lines. An unknown key, a repeated `floor-mb` or a bad number is a named refusal,
 /// never a default (a typo would otherwise silently drop a reserve).
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     let mut floor_seen = false;
+    let mut learn_seen = false;
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -120,8 +127,13 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 floor_seen = true;
             }
             ["floor-mb", _] => return Err(format!("line {}: floor-mb given twice", i + 1)),
+            ["learn-first-mb", v] if !learn_seen => {
+                s.learn_first_mb = num(v)?.max(1);
+                learn_seen = true;
+            }
+            ["learn-first-mb", _] => return Err(format!("line {}: learn-first-mb given twice", i + 1)),
             ["reserve", name, v] => s.reserves.push(((*name).to_string(), num(v)?)),
-            _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: floor-mb <MB>, reserve <process> <MB>)", i + 1)),
+            _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: floor-mb <MB>, learn-first-mb <MB>, reserve <process> <MB>)", i + 1)),
         }
     }
     Ok(s)
@@ -271,6 +283,33 @@ pub fn parse_wsl_unit(s: &str) -> Option<(&str, &str)> {
     (ok(distro) && ok(unit)).then_some((distro, unit))
 }
 
+/// The ceiling a LEARNED job asks (`admit run --learn`): half again its biggest measured peak (a job's peak
+/// moves from run to run: a render of a longer clip, a build of one more crate), else the machine's first
+/// size; never above the caller's cap. 🛑 Never a number written by a human: a written size is wrong the day
+/// the job changes; the kernel's peak is not.
+pub fn learned_ceiling(known_mb: Option<u64>, first_mb: u64, cap_mb: Option<u64>) -> u64 {
+    let want = known_mb.map_or(first_mb, |k| k.saturating_add(k / 2)).max(1);
+    cap_mb.map_or(want, |c| want.min(c.max(1)))
+}
+
+/// What a learned job's run teaches (the stored peak, MB). Killed or refused AT its ceiling: it needed at
+/// least what it was given, so the next ceiling grows by half (`learned_ceiling`). Otherwise its measured peak.
+/// 🛑 NEVER lowered: one small run must not shrink the room the big one needs (the same rule as forge's
+/// `measured_need`); under-asking is caught by the kernel ceiling, over-asking only waits longer.
+pub fn learned_after(known_mb: Option<u64>, peak_mb: Option<u64>, hit: bool, given_mb: u64) -> Option<u64> {
+    let seen = if hit { Some(given_mb) } else { peak_mb };
+    match (known_mb, seen) {
+        (Some(k), Some(s)) => Some(k.max(s)),
+        (k, s) => k.or(s),
+    }
+}
+
+/// A learned job's name, the key of its stored peak (one file in the shared folder): letters, digits, `._-`,
+/// 1 to 100 characters. Anything else is refused by name, never cleaned up into another job's key.
+pub fn learned_name_ok(name: &str) -> bool {
+    (1..=100).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// A job started through `wsl` / `wsl.exe` WITHOUT naming the unit its memory lives in: REFUSED by `run`.
 /// 🛑 Its work runs in the WSL VM, out of sight of the Windows job object: unnamed, the door can only count its
 /// whole ceiling as « may still take » while the same pages also sit in the WSL pool (counted twice, 08/12/2026:
@@ -354,6 +393,27 @@ mod wsl_unit_tests {
         assert_eq!(parse_head_blocks(t), vec![("/f/a".to_string(), 2), ("/f/c".to_string(), 2)]);
         assert_eq!(parse_head_blocks("==> /f/a <==\nmax\n==> /f/b <==\n0\n"), vec![("/f/b".to_string(), 0)]);
         assert!(parse_head_blocks("2097152\n").is_empty(), "a value without its file is never taken");
+    }
+
+    #[test]
+    fn a_learned_job_asks_what_it_measured_never_a_written_number() {
+        assert_eq!(learned_ceiling(None, 2048, None), 2048, "first run: the machine's first size");
+        assert_eq!(learned_ceiling(None, 2048, Some(1000)), 1000, "never above the cap");
+        assert_eq!(learned_ceiling(Some(1000), 2048, None), 1500, "half again its peak");
+        assert_eq!(learned_ceiling(Some(1000), 2048, Some(1200)), 1200);
+        assert_eq!(learned_ceiling(Some(0), 0, None), 1, "never a zero ceiling");
+        assert_eq!(learned_after(None, Some(300), false, 2048), Some(300), "the first peak is the measure");
+        assert_eq!(learned_after(Some(900), Some(300), false, 1350), Some(900), "never lowered");
+        assert_eq!(learned_after(Some(300), Some(700), false, 450), Some(700), "a bigger run raises it");
+        assert_eq!(learned_after(Some(300), Some(10), true, 450), Some(450), "hit: at least what it was given");
+        assert_eq!(learned_after(None, None, false, 2048), None, "nothing measured, nothing learned");
+        assert_eq!(learned_after(Some(5), None, false, 8), Some(5));
+        assert!(learned_name_ok("pub3d-render.v2") && !learned_name_ok("a b") && !learned_name_ok("") && !learned_name_ok("../x"));
+        assert!(!learned_name_ok(&"a".repeat(101)));
+        let s = parse_settings("learn-first-mb 512\n").unwrap();
+        assert_eq!((s.learn_first_mb, s.floor_mb), (512, DEFAULT_FLOOR_MB));
+        assert_eq!(parse_settings("").unwrap().learn_first_mb, DEFAULT_LEARN_FIRST_MB);
+        assert!(parse_settings("learn-first-mb 1\nlearn-first-mb 2").unwrap_err().contains("twice"));
     }
 
     #[test]

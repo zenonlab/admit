@@ -58,7 +58,7 @@ once its process is gone) and one machine lock held only while deciding (millise
 Shell, PowerShell or a VM launcher use the SAME door through the `admit` binary (crate `admit-cli`):
 
 ```
-admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit D/U] -- <program> [args...]
+admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit D/U] -- <program> [args...]
 admit status
 admit jobs [--below P]
 ```
@@ -69,6 +69,19 @@ whole tree and admit starts it again once the door lets it back: the caller sees
 (Windows) starts it without a console. `--wsl-unit <distro>/<unit>`: see `wsl_unit` above. `status` prints memory left, the floor and every holder. `jobs` prints
 one line per running job, `<pid> TAB <priority> TAB <yields y|n> TAB <age s|-> TAB <name>` (a stable form for tools: a
 coding-agent hook names development work left running), only those below priority P with `--below P`.
+
+## Learned size: no number written by hand
+`--learn --name N` runs ANY program (a render, a converter, a test suite) without a size written by a human:
+- the ceiling is half again the biggest peak the kernel measured on N's past runs
+  (`admit_decide::learned_ceiling`); a first run gets the machine file's `learn-first-mb` (default 2048);
+- after each run the peak is kept under N (`admit::write_learned`, one small file in `ADMIT_LEARNED`, else
+  `%ProgramData%\admit\learned` / `/var/tmp/admit-learned`), NEVER lowered (`admit_decide::learned_after`):
+  one small run never shrinks the room the big one needs;
+- a run that fails AT its ceiling teaches "at least what it was given": the next one asks half again;
+  `--again-at-ceiling` (idempotent jobs only) starts it again at once, at most 4 times;
+- `--max` is then only a cap. The name is the key: letters, digits, `._-`, required, never guessed.
+- Not for a WSL job (its memory lives in its scope, out of the measured peak): refused, give `--max`.
+  macOS measures no peak: a learned job keeps its first size there.
 
 ## Relay: priority and yield
 `priority` says how much a job matters (0 background work nobody waits for, 1 builds, 2 what the human waits
@@ -89,11 +102,12 @@ A ledger line written before ranks reads as priority 0, never asked: mixed versi
 names. Absent: a 3072 MB floor and no reserve.
 
     floor-mb 4096                 # kept for the human's own programs
+    learn-first-mb 1024           # the first ceiling of a learned job (admit run --learn)
     reserve vmmemWSL 10240        # a process that grows outside admit up to a cap the kernel enforces
     reserve RamDyn.exe 12288      # (a VM capped by its hypervisor, a RAM disk capped by its size)
 
 A reserved process counts its cap minus what it already holds (Windows: a process no handle opens, such as a
-VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` or a
+VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` / `learn-first-mb` or a
 bad number is refused by name, never defaulted.
 
 ## What it does not cover

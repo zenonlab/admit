@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 
 pub use admit_decide::{Held, Refusal, Settings};
+/// The pure decisions, for callers that size a job themselves (`admit` the program: learned ceilings).
+pub use admit_decide as decide;
 
 #[cfg(windows)]
 mod win;
@@ -251,6 +253,38 @@ pub fn ledger_dir() -> PathBuf {
         return PathBuf::from(p);
     }
     os::default_ledger_dir()
+}
+
+/// The folder of LEARNED peaks (`admit run --learn`): `ADMIT_LEARNED`, else Windows `%ProgramData%\admit\learned`,
+/// Unix `/var/tmp/admit-learned` (kept across restarts, unlike the ledger). One small file per job name, a
+/// number of MB: bounded by the names a machine uses, never by time (a few bytes each).
+pub fn learned_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("ADMIT_LEARNED") {
+        return PathBuf::from(p);
+    }
+    os::default_learned_dir()
+}
+
+/// The peak learned for `name` (MB); `None` = never measured, or a name refused by `learned_name_ok`.
+pub fn read_learned(name: &str) -> Option<u64> {
+    if !admit_decide::learned_name_ok(name) {
+        return None;
+    }
+    fs::read_to_string(learned_dir().join(name)).ok()?.trim().parse().ok()
+}
+
+/// Keeps the peak learned for `name`, written whole (a temporary file renamed): a reader never sees half a number.
+pub fn write_learned(name: &str, mb: u64) -> io::Result<()> {
+    if !admit_decide::learned_name_ok(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("learned job name « {name} »: letters, digits, ._- only")));
+    }
+    let dir = learned_dir();
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    fs::write(&tmp, format!("{mb}\n"))?;
+    fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Memory the machine can still give, MB (Windows: min(commit left, RAM available); Linux: MemAvailable,

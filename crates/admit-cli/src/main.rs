@@ -1,11 +1,15 @@
 //! `admit`: the memory door for programs that are not Rust (shell, PowerShell, a VM launcher). The SAME door
 //! as the library: same ledger, same lock, same addition, same kernel ceiling, same relay.
 //!
-//!   admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait]
-//!             [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]
+//!   admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB]
+//!             [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]
 //!   admit status
 //!
 //! `run` waits for room (unless --no-wait), runs the command under its ceiling and exits with its code.
+//! `--learn` (any program, any project): NO size written by a human. The ceiling comes from the peak the kernel
+//! measured on the job's last runs, kept under its `--name` (`admit::read_learned`); first run = the machine's
+//! `learn-first-mb`; `--max` is then only a cap. `--again-at-ceiling` (idempotent jobs only: a render, a build):
+//! a run that failed AT its ceiling starts again with more, at most `AGAIN_MAX` times.
 //! `--yields`: when a more important job asks for the room, the command is stopped and started again once the
 //! door lets it back (the restart is admit's, the caller sees one run). Exit 4 = refused by the door (named on
 //! stderr), 2 = bad usage.
@@ -20,6 +24,8 @@ const USAGE: u8 = 2;
 /// How often a yielding command's owner (this program) looks whether it is asked to give way: the same
 /// watch turn as forge's. The only timer here (asked vs not asked is not a kernel event).
 const WATCH_EVERY: Duration = Duration::from_secs(1);
+/// Restarts of a learned job that failed AT its ceiling (each one asks half again): 2 GB grows past 10 GB in 4.
+const AGAIN_MAX: u32 = 4;
 
 struct Args {
     name: String,
@@ -31,12 +37,14 @@ struct Args {
     wait: bool,
     no_window: bool,
     wsl_unit: Option<String>,
+    learn: bool,
+    again: bool,
     program: String,
     rest: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, program: String::new(), rest: Vec::new() };
+    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, learn: false, again: false, program: String::new(), rest: Vec::new() };
     let mut max = None;
     let mut i = 0;
     let num = |v: Option<&String>, k: &str| -> Result<u64, String> { v.ok_or(format!("{k} needs a number"))?.parse().map_err(|_| format!("{k} needs a number of MB")) };
@@ -72,6 +80,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--yields" => a.yields = true,
             "--no-wait" => a.wait = false,
             "--no-window" => a.no_window = true,
+            "--learn" => a.learn = true,
+            "--again-at-ceiling" => a.again = true,
             "--wsl-unit" => {
                 a.wsl_unit = Some(args.get(i + 1).ok_or("--wsl-unit needs <distro>/<unit>")?.clone());
                 i += 1;
@@ -80,9 +90,25 @@ fn parse(args: &[String]) -> Result<Args, String> {
         }
         i += 1;
     }
-    a.max_mb = max.ok_or("--max is required")?;
     if a.program.is_empty() {
         return Err("no command: admit run --max <MB> -- <program> [args...]".into());
+    }
+    if a.learn {
+        // The name IS the key of the learned peak: never guessed from the program (two jobs of one program, a
+        // render and a probe, need different room).
+        if !admit::decide::learned_name_ok(&a.name) {
+            return Err("--learn needs --name <letters, digits, ._-> (the key its measured peak is kept under)".into());
+        }
+        // A WSL job's memory lives in its scope, out of the job object's peak: nothing true to learn from here.
+        if a.wsl_unit.is_some() {
+            return Err("--learn cannot measure a WSL job (its memory lives in the scope): give --max".into());
+        }
+        a.max_mb = max.unwrap_or(0); // 0 = no cap
+    } else {
+        if a.again {
+            return Err("--again-at-ceiling needs --learn (a fixed --max would fail the same way again)".into());
+        }
+        a.max_mb = max.ok_or("--max is required (or --learn --name N: the size is measured, never written)")?;
     }
     if a.name.is_empty() {
         a.name = a.program.clone();
@@ -102,10 +128,40 @@ fn stop_tree(pid: u32) {
     let _ = pid;
 }
 
+/// One look at a learned job: its biggest peak so far, and whether it ever hit its ceiling.
+fn look(h: &admit::Hold, peak: &mut Option<u64>, hit: &mut bool) {
+    if let Some(p) = h.peak_mb() {
+        *peak = Some(peak.map_or(p, |q| q.max(p)));
+    }
+    *hit |= h.hit_ceiling() == Some(true);
+}
+
 fn run(a: &Args) -> ExitCode {
+    let first_mb = if a.learn {
+        match admit::settings() {
+            Ok(s) => s.learn_first_mb,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(REFUSED);
+            }
+        }
+    } else {
+        0
+    };
+    let mut known = if a.learn { admit::read_learned(&a.name) } else { None };
+    let mut again = 0;
+    'start: loop {
+    let cap = (a.max_mb > 0).then_some(a.max_mb);
+    let max_mb = if a.learn { admit::decide::learned_ceiling(known, first_mb, cap) } else { a.max_mb };
+    if a.learn {
+        match known {
+            Some(k) => eprintln!("admit: {}: ceiling {max_mb} MB (learned peak {k} MB)", a.name),
+            None => eprintln!("admit: {}: ceiling {max_mb} MB (first run, learn-first-mb)", a.name),
+        }
+    }
     let req = admit::Request {
         name: &a.name,
-        max_mb: a.max_mb,
+        max_mb,
         min_mb: a.min_mb,
         wait: a.wait,
         beside_mb: a.beside_mb,
@@ -134,11 +190,15 @@ fn run(a: &Args) -> ExitCode {
                 return ExitCode::from(REFUSED);
             }
         };
-        if !a.yields {
+        if !a.yields && !a.learn {
             let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
             drop(hold);
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
+        // Learned: the kernel's peak is read at every watch turn (Linux knows it only while the scope lives) and
+        // once more at the end (Windows keeps it after the exit).
+        let mut peak: Option<u64> = None;
+        let mut hit = false;
         // The kernel says when the command ends (a waiting thread); the main thread looks for an ask each turn.
         let pid = child.id();
         let (tx, rx) = mpsc::channel();
@@ -150,12 +210,43 @@ fn run(a: &Args) -> ExitCode {
         loop {
             match rx.recv_timeout(WATCH_EVERY) {
                 Ok(code) => {
+                    if a.learn {
+                        look(&hold, &mut peak, &mut hit);
+                    }
                     drop(hold);
                     let _ = waiter.join();
+                    if a.learn {
+                        let learned = admit::decide::learned_after(known, peak, hit, max_mb);
+                        if learned != known {
+                            if let Some(l) = learned {
+                                if let Err(e) = admit::write_learned(&a.name, l) {
+                                    eprintln!("admit: {}: measured {l} MB, not kept: {e}", a.name);
+                                }
+                            }
+                        }
+                        // Failed AT its ceiling: more room, again (only when asked: the job must be idempotent).
+                        let grown = admit::decide::learned_ceiling(learned, first_mb, cap);
+                        if code != 0 && hit && a.again && again < AGAIN_MAX && grown > max_mb {
+                            again += 1;
+                            eprintln!("admit: {} failed AT its {max_mb} MB ceiling: started again with {grown} MB ({again}/{AGAIN_MAX})", a.name);
+                            known = learned;
+                            continue 'start;
+                        }
+                        if code != 0 && hit {
+                            eprintln!("admit: {} failed AT its {max_mb} MB ceiling: the next run asks {grown} MB", a.name);
+                        }
+                    }
                     return ExitCode::from(u8::try_from(code).unwrap_or(1));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return ExitCode::from(1),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if a.learn {
+                        look(&hold, &mut peak, &mut hit);
+                    }
+                }
+            }
+            if !a.yields {
+                continue;
             }
             if let Some(who) = hold.asked_to_yield() {
                 eprintln!("admit: GAVE WAY: {who} matters more and waits for the memory {} holds; it starts again once there is room", a.name);
@@ -166,6 +257,7 @@ fn run(a: &Args) -> ExitCode {
                 break;
             }
         }
+    }
     }
 }
 
@@ -216,7 +308,7 @@ fn main() -> ExitCode {
         Some("status") => status(),
         Some("jobs") => jobs(&args[1..]),
         _ => {
-            eprintln!("usage: admit run [--name N] --max MB [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]\n       admit status");
+            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]\n       admit status");
             ExitCode::from(USAGE)
         }
     }

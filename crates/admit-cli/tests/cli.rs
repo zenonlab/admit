@@ -7,11 +7,16 @@ use std::process::{Command, Stdio};
 
 const ROLE: &str = "ADMIT_CLI_ROLE";
 
-/// `exit:<n>` exits n; `yield:<file>` holds its room the first time (until stopped), then exits 0.
+/// `exit:<n>` exits n; `yield:<file>` holds its room the first time (until stopped), then exits 0;
+/// `eat:<MB>` commits and touches that much memory, then exits 0 (dies if the ceiling refuses it).
 #[test]
 fn role() {
     match std::env::var(ROLE).as_deref() {
         Ok(r) if r.starts_with("exit:") => std::process::exit(r[5..].parse().unwrap()),
+        Ok(r) if r.starts_with("eat:") => {
+            let v = vec![1u8; r[4..].parse::<usize>().unwrap() << 20];
+            std::process::exit(i32::from(v[v.len() / 2] != 1));
+        }
         Ok(r) if r.starts_with("yield:") => {
             let mark = &r[6..];
             if std::fs::metadata(mark).is_err() {
@@ -28,6 +33,40 @@ fn admit(base: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_admit"));
     c.env("ADMIT_MACHINE_CONF", base.join("machine.conf")).env("ADMIT_LEDGER", base.join("ledger"));
     c
+}
+
+/// `--learn`: no size written. A job eating 200 MB under a first ceiling of 64 fails AT it, starts again with
+/// half more each time until it fits, and the peak is kept for the next run. Windows: the kernel's peak and
+/// ceiling hit are known after the exit (Linux only while the scope lives; macOS has no ceiling).
+#[cfg(windows)]
+#[test]
+fn a_learned_job_measures_itself_and_grows_at_its_ceiling() {
+    let base = std::env::temp_dir().join(format!("admit-learn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), "floor-mb 0\nlearn-first-mb 64\n").unwrap();
+    let me = me();
+    let learn = |args: &[&str], role: &str| {
+        let o = admit(&base).env("ADMIT_LEARNED", base.join("learned")).arg("run").args(args).arg("--").args(role_args(&me)).env(ROLE, role).output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    // Usage: a learned job is named (its key), never sized by hand AND learned again with a fixed size.
+    assert_eq!(learn(&["--learn"], "exit:0").0, Some(2), "--learn without --name");
+    assert_eq!(learn(&["--max", "64", "--again-at-ceiling"], "exit:0").0, Some(2), "again without --learn");
+    let (code, said) = learn(&["--name", "eater", "--learn", "--again-at-ceiling"], "eat:200");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("first run") && said.contains("started again with"), "{said}");
+    let kept: u64 = std::fs::read_to_string(base.join("learned").join("eater")).unwrap().trim().parse().unwrap();
+    assert!(kept >= 200, "the measured peak is kept: {kept}");
+    // The next run asks from what was measured, and fits at once.
+    let (code, said) = learn(&["--name", "eater", "--learn", "--again-at-ceiling"], "eat:200");
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&format!("learned peak {kept} MB")) && !said.contains("started again"), "{said}");
+    // Without --again-at-ceiling a failure at the ceiling is said, and the next run asks more.
+    let (code, said) = learn(&["--name", "small", "--learn"], "eat:200");
+    assert_ne!(code, Some(0));
+    assert!(said.contains("the next run asks 96 MB"), "{said}");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 fn me() -> PathBuf {

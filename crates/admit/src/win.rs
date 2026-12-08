@@ -191,6 +191,10 @@ pub fn default_ledger_dir() -> PathBuf {
     program_data().join("ledger")
 }
 
+pub fn default_learned_dir() -> PathBuf {
+    program_data().join("learned")
+}
+
 fn program_data() -> PathBuf {
     // Read from the system, never written here (every Windows sets ProgramData; ALLUSERSPROFILE is its old
     // name; a process started with an empty environment falls back to the temp folder, still shared).

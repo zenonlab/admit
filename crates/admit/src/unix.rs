@@ -28,6 +28,11 @@ pub fn default_settings_path() -> PathBuf {
     PathBuf::from("/etc/admit.conf")
 }
 
+/// Kept across restarts (/var/tmp survives a reboot, /dev/shm does not): a learned peak is worth keeping.
+pub fn default_learned_dir() -> PathBuf {
+    PathBuf::from("/var/tmp/admit-learned")
+}
+
 pub fn default_ledger_dir() -> PathBuf {
     if cfg!(target_os = "linux") { PathBuf::from("/dev/shm/admit") } else { PathBuf::from("/tmp/admit") }
 }
