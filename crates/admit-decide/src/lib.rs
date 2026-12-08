@@ -271,6 +271,16 @@ pub fn parse_wsl_unit(s: &str) -> Option<(&str, &str)> {
     (ok(distro) && ok(unit)).then_some((distro, unit))
 }
 
+/// A job started through `wsl` / `wsl.exe` WITHOUT naming the unit its memory lives in: REFUSED by `run`.
+/// 🛑 Its work runs in the WSL VM, out of sight of the Windows job object: unnamed, the door can only count its
+/// whole ceiling as « may still take » while the same pages also sit in the WSL pool (counted twice, 08/12/2026:
+/// a build beside the bench VM refused for memory nobody held). Fail-closed by construction: no caller can
+/// forget it. `--wsl-unit <distro>/<unit>` names it (`systemd-run --scope --unit=<unit>` in the distribution).
+pub fn wsl_job_unnamed(program: &str, wsl_unit: Option<&str>) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+    (name == "wsl" || name == "wsl.exe") && wsl_unit.is_none()
+}
+
 /// The unit's cgroup file read in the distribution (cgroup v2, systemd's system slice). A name ending in
 /// `.scope` or `.service` is taken as is, any other gets `.service`. ⚠️ A program `wsl.exe` starts from Windows
 /// lives OUTSIDE every unit (cgroup `/non-systemd`, measured 08/12/2026: QEMU 1.3 GB there, its service 2 MB):
@@ -344,6 +354,16 @@ mod wsl_unit_tests {
         assert_eq!(parse_head_blocks(t), vec![("/f/a".to_string(), 2), ("/f/c".to_string(), 2)]);
         assert_eq!(parse_head_blocks("==> /f/a <==\nmax\n==> /f/b <==\n0\n"), vec![("/f/b".to_string(), 0)]);
         assert!(parse_head_blocks("2097152\n").is_empty(), "a value without its file is never taken");
+    }
+
+    #[test]
+    fn a_wsl_job_must_name_where_its_memory_lives() {
+        assert!(wsl_job_unnamed("wsl.exe", None));
+        assert!(wsl_job_unnamed("WSL", None));
+        assert!(wsl_job_unnamed("bin\\wsl.exe", None));
+        assert!(!wsl_job_unnamed("wsl.exe", Some("archlinux/forge-1.scope")));
+        assert!(!wsl_job_unnamed("cargo", None));
+        assert!(!wsl_job_unnamed("wslview", None), "only wsl itself runs a job in the VM");
     }
 
     #[test]

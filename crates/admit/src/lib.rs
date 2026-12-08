@@ -344,6 +344,12 @@ pub fn check(max_mb: u64) -> Result<(), Error> {
 /// ⚠️ `configure` MUST NOT set Windows creation flags (use `req.windows_creation_flags`): admit needs
 /// CREATE_SUSPENDED to place the child in its job before it runs.
 pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mut Command)) -> Result<Job, Error> {
+    if cfg!(windows) && admit_decide::wsl_job_unnamed(&program.as_ref().to_string_lossy(), req.wsl_unit) {
+        return Err(Error::Os(format!(
+            "REFUSED: {} runs its work in WSL: name the unit its memory lives in (Request::wsl_unit, --wsl-unit <distro>/<unit>), or the door counts it twice",
+            program.as_ref().to_string_lossy()
+        )));
+    }
     if let Some(u) = req.wsl_unit {
         if !cfg!(windows) {
             return Err(Error::Os(format!("wsl unit {u}: only for a job started from Windows (elsewhere its own ceiling already counts it)")));

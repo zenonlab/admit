@@ -38,6 +38,9 @@ lives outside every unit otherwise): its use is that unit's cgroup `memory.curre
 never the few MB of `wsl.exe`. That memory already sits in the WSL pool, out of « memory left »: without it the job
 was counted twice. Names: letters, digits, `._-` only (each one argument to `wsl.exe`, never a shell); unreadable =
 the job counted whole. A separate `<entry>.wsl` file in the ledger, so an older reader counts the job whole.
+A job whose program IS `wsl` / `wsl.exe` and names no unit is REFUSED on Windows (`admit_decide::wsl_job_unnamed`):
+its work runs where the job object cannot see, so it would always be counted twice. A wrapper (a script that
+starts `wsl.exe` itself) is not seen through: it is counted whole, the safe direction.
 
 `min_mb: Some(n)` asks for whatever fits between `n` and `max_mb`, decided under the lock (`job.hold().max_mb()`
 says what it got). `job.hold().hit_ceiling()` says whether the job reached its ceiling (Windows: the kernel's peak counts the
