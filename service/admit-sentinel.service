@@ -1,0 +1,19 @@
+# admit's sentinel on Linux (DESIGN.md section 4): holds the boxes (user.slice capped, system.slice protected,
+# systemd-oomd on user.slice) and relieves memory pressure through the relay. Restarted if it dies.
+# Install: copy to /etc/systemd/system/, then `systemctl enable --now systemd-oomd admit-sentinel`.
+[Unit]
+Description=admit sentinel: memory boxes and pressure relief
+After=systemd-oomd.service
+Wants=systemd-oomd.service
+
+[Service]
+ExecStart=/usr/local/bin/admit sentinel
+Restart=always
+RestartSec=1
+# Its own memory first: it must never starve at the moment it is needed.
+OOMScoreAdjust=-1000
+MemoryMin=16M
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

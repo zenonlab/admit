@@ -9,6 +9,8 @@
 //! second) and NEVER by a measured average (a peak is what freezes a machine with no page file).
 #![forbid(unsafe_code)]
 
+pub mod plan;
+
 use std::fmt;
 
 /// Something that may still grow: a running job (its declared ceiling) or a reserved process (its cap).
@@ -92,6 +94,17 @@ pub struct Settings {
     pub reserves: Vec<(String, u64)>,
     /// Ceiling of a LEARNED job's first run (`admit run --learn`, nothing measured yet), MB.
     pub learn_first_mb: u64,
+    /// The planner's lines (`plan::POLICY_KEYS`), checked here, applied by `Settings::policy` once the
+    /// machine's profile is detected.
+    pub policy_lines: Vec<(usize, Vec<String>)>,
+}
+
+impl Settings {
+    /// The machine's policy: the detected profile (or the file's `profile`), then every key of the file.
+    pub fn policy(&self, detected: plan::Profile) -> Result<plan::Policy, String> {
+        let l: Vec<(usize, Vec<&str>)> = self.policy_lines.iter().map(|(n, w)| (*n, w.iter().map(String::as_str).collect())).collect();
+        plan::parse_policy(&l, detected)
+    }
 }
 
 /// The floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
@@ -103,7 +116,7 @@ pub const DEFAULT_LEARN_FIRST_MB: u64 = 2048;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { floor_mb: DEFAULT_FLOOR_MB, reserves: Vec::new(), learn_first_mb: DEFAULT_LEARN_FIRST_MB }
+        Settings { floor_mb: DEFAULT_FLOOR_MB, reserves: Vec::new(), learn_first_mb: DEFAULT_LEARN_FIRST_MB, policy_lines: Vec::new() }
     }
 }
 
@@ -133,9 +146,11 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
             }
             ["learn-first-mb", _] => return Err(format!("line {}: learn-first-mb given twice", i + 1)),
             ["reserve", name, v] => s.reserves.push(((*name).to_string(), num(v)?)),
-            _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: floor-mb <MB>, learn-first-mb <MB>, reserve <process> <MB>)", i + 1)),
+            [k, ..] if plan::POLICY_KEYS.contains(k) => s.policy_lines.push((i + 1, w.iter().map(|x| (*x).to_string()).collect())),
+            _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: floor-mb, learn-first-mb, reserve, {})", i + 1, plan::POLICY_KEYS.join(", "))),
         }
     }
+    s.policy(plan::Profile::Desktop)?;
     Ok(s)
 }
 

@@ -83,6 +83,24 @@ coding-agent hook names development work left running), only those below priorit
 - Not for a WSL job (its memory lives in its scope, out of the measured peak): refused, give `--max`.
   macOS measures no peak: a learned job keeps its first size there.
 
+## Boxes and the sentinel: no freeze, whatever runs
+The door counts the jobs started through it; a program started by hand (a browser, a game, a tool nobody has
+seen yet) still grows freely. `admit sentinel` closes that, with NO program name anywhere (DESIGN.md is the
+contract, every rule with the attack it survived):
+- the user's processes live in ONE box the kernel caps (Windows: a job object fed by the shell's job completion
+  port, each program boxed when the kernel reports its birth; Linux: `user.slice MemoryMax` + `systemd-oomd`);
+  the desktop shell stays outside it, so a full box stops a program, never the screen;
+- the cap = RAM - the system's measured part - the shell's measured peak - `cap vm|ramdisk`; RAM, never RAM +
+  swap (thrashing is a freeze too);
+- under the kernel's pressure event (Windows `CreateMemoryResourceNotification`, Linux PSI) the fewest yielding
+  jobs that matter less give way (`admit::ask_to_yield`), never a kill by the sentinel;
+- `admit sentinel --plan` prints the decision and changes nothing. The planner (`admit_decide::plan`) also shares
+  free memory by learned time-per-memory curves (`allocate`), picks who unloads (`unload_choice`), and reads
+  profiles and policy keys (`profile`, `reserve-system`, `goal`, `priority`, `min-gain`, `lend`,
+  `unload-to-disk`, `aging`, `notify`, `user`, `cap`) from the machine file.
+- Service files: `service/admit-sentinel.service` (systemd), `service/admit-sentinel.xml` (Windows logon task,
+  restarted on failure). macOS: no box exists for an ordinary app; its compressor and swap are the guarantee.
+
 ## Relay: priority and yield
 `priority` says how much a job matters (0 background work nobody waits for, 1 builds, 2 what the human waits
 for, such as a local AI's answer); `yields: true` says its owner restarts it when asked (it loses only time).

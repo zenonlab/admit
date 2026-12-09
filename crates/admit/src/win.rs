@@ -546,3 +546,302 @@ mod tests {
         assert!(seen.iter().all(Option::is_some), "a present process read as unknown: its whole cap would be reserved again: {seen:?}");
     }
 }
+
+// ---------------------------------------------------------------- Boxes (DESIGN.md sections 3 and 4)
+// The sentinel runs IN the user's session (a logon task, restarted by the Task Scheduler on failure): there it
+// sees the shell window and holds the user's processes; session 0 (services, drivers) is the system's reserve.
+
+#[repr(C)]
+struct CompletionPortInfo {
+    key: *mut c_void,
+    port: HANDLE,
+}
+
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+unsafe extern "system" {
+    fn CreateIoCompletionPort(file: HANDLE, existing: HANDLE, key: usize, threads: u32) -> HANDLE;
+    fn GetQueuedCompletionStatus(port: HANDLE, bytes: *mut u32, key: *mut usize, overlapped: *mut *mut c_void, ms: u32) -> i32;
+    fn CreateMemoryResourceNotification(kind: i32) -> HANDLE;
+    fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+    fn GetCurrentProcess() -> HANDLE;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(p: HANDLE, access: u32, token: *mut HANDLE) -> i32;
+    fn GetTokenInformation(t: HANDLE, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetShellWindow() -> HANDLE;
+    fn GetWindowThreadProcessId(w: HANDLE, pid: *mut u32) -> u32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PowerStatus {
+    ac: u8,
+    battery_flag: u8,
+    percent: u8,
+    saver: u8,
+    life: u32,
+    full: u32,
+}
+
+unsafe extern "system" {
+    fn GetSystemPowerStatus(s: *mut PowerStatus) -> i32;
+}
+
+const ASSOCIATE_COMPLETION_PORT_CLASS: i32 = 7;
+const MSG_NEW_PROCESS: u32 = 6;
+const SET_QUOTA_TERMINATE: u32 = 0x0100 | 0x0001;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_USER_CLASS: i32 = 1;
+const WAIT_TIMEOUT: u32 = 0x102;
+
+/// RAM, swap (page file beyond RAM) and what is left, MB: what the planner needs about the machine.
+pub fn machine_memory() -> Option<(u64, u64, u64)> {
+    let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page_file: 0, avail_page_file: 0, total_virtual: 0, avail_virtual: 0, avail_extended: 0 };
+    // SAFETY: `m` is a local of the documented size, `length` set as required.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    Some((m.total_phys / MB, m.total_page_file.saturating_sub(m.total_phys) / MB, m.avail_page_file.min(m.avail_phys) / MB))
+}
+
+/// A battery is present (`battery_flag` 128 = no system battery, 255 = unknown).
+pub fn has_battery() -> bool {
+    let mut st = PowerStatus::default();
+    // SAFETY: a local of the documented size.
+    (unsafe { GetSystemPowerStatus(&mut st) } != 0) && st.battery_flag != 128 && st.battery_flag != 255
+}
+
+/// The desktop shell's process, as the OS names it (`GetShellWindow`): never a program name.
+pub fn shell_pid() -> Option<u32> {
+    // SAFETY: user32 calls on this session's desktop; the pid is a local.
+    let w = unsafe { GetShellWindow() };
+    if w.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(w, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+fn token_user_matches(p: HANDLE, mine: &[u8]) -> bool {
+    let mut t: HANDLE = std::ptr::null_mut();
+    // SAFETY: token handle owned below; the buffer is a local Vec of the length given.
+    if unsafe { OpenProcessToken(p, TOKEN_QUERY, &mut t) } == 0 {
+        return false;
+    }
+    let Some(t) = Owned::new(t) else { return false };
+    let mut buf = vec![0u8; 256];
+    let mut len = 0u32;
+    if unsafe { GetTokenInformation(t.0, TOKEN_USER_CLASS, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len) } == 0 {
+        return false;
+    }
+    let mut me = mine.to_vec();
+    let a = buf.as_mut_ptr().cast::<SidAndAttributes>();
+    let b = me.as_mut_ptr().cast::<SidAndAttributes>();
+    // SAFETY: both buffers hold a TOKEN_USER written by GetTokenInformation (its SID points inside the buffer).
+    unsafe { EqualSid((*a).sid, (*b).sid) != 0 }
+}
+
+fn my_token_user() -> Option<Vec<u8>> {
+    let mut t: HANDLE = std::ptr::null_mut();
+    // SAFETY: as in token_user_matches, on this process.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) } == 0 {
+        return None;
+    }
+    let t = Owned::new(t)?;
+    let mut buf = vec![0u8; 256];
+    let mut len = 0u32;
+    (unsafe { GetTokenInformation(t.0, TOKEN_USER_CLASS, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len) } != 0).then_some(buf)
+}
+
+/// The applications box of one session (DESIGN.md section 3): a job with a memory cap holding the user's
+/// processes, nested under an uncapped WATCH job whose completion port names every process born in the shell's
+/// tree, so each is boxed the moment the kernel reports it. The shell itself stays in the watch job only: a
+/// full applications box never freezes the screen. 🛑 No KILL_ON_JOB_CLOSE: the sentinel dying must never kill
+/// the user's programs; the jobs are named, a restarted sentinel reopens them.
+pub struct AppsBox {
+    watch: Owned,
+    apps: Owned,
+    port: Owned,
+}
+
+// SAFETY: kernel handles, valid from any thread (see Owned).
+unsafe impl Sync for AppsBox {}
+
+impl AppsBox {
+    /// Creates (or reopens) the box `name` (a kernel object name: `Local\...` for this session) capped at `cap_mb`.
+    pub fn open(name: &str, cap_mb: u64) -> io::Result<AppsBox> {
+        let err = || io::Error::last_os_error();
+        // SAFETY: named objects created here and owned; the limit and port structures are locals of their size.
+        let watch = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wide(OsStr::new(&format!("{name}-watch"))).as_ptr()) }).ok_or_else(err)?;
+        let apps = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wide(OsStr::new(name)).as_ptr()) }).ok_or_else(err)?;
+        let port = Owned::new(unsafe { CreateIoCompletionPort(INVALID, std::ptr::null_mut(), 0, 1) }).ok_or_else(err)?;
+        let info = CompletionPortInfo { key: std::ptr::null_mut(), port: port.0 };
+        if unsafe { SetInformationJobObject(watch.0, ASSOCIATE_COMPLETION_PORT_CLASS, (&info as *const CompletionPortInfo).cast(), std::mem::size_of::<CompletionPortInfo>() as u32) } == 0 {
+            return Err(err());
+        }
+        let b = AppsBox { watch, apps, port };
+        b.set_cap(cap_mb)?;
+        Ok(b)
+    }
+
+    /// Changes the cap live (the planner lends or takes back). Below what the box holds, the kernel refuses
+    /// new commits until it falls back under: nothing is killed by this call.
+    pub fn set_cap(&self, cap_mb: u64) -> io::Result<()> {
+        let mut x = ExtendedLimit::default();
+        x.basic.flags = LIMIT_JOB_MEMORY;
+        x.job_memory = (cap_mb.max(1) * MB) as usize;
+        // SAFETY: a local of the documented size.
+        if unsafe { SetInformationJobObject(self.apps.0, EXTENDED_LIMIT_CLASS, (&x as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The most the box ever held (the kernel's peak), MB.
+    pub fn peak_mb(&self) -> Option<u64> {
+        let mut x = ExtendedLimit::default();
+        let mut ret = 0u32;
+        // SAFETY: a local of the documented size.
+        (unsafe { QueryInformationJobObject(self.apps.0, EXTENDED_LIMIT_CLASS, (&mut x as *mut ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32, &mut ret) } != 0).then(|| x.peak_job_memory as u64 / MB)
+    }
+
+    fn assign(job: HANDLE, pid: u32) -> io::Result<()> {
+        // SAFETY: handle owned; assigning only adds the process to the job.
+        let h = Owned::new(unsafe { OpenProcess(SET_QUOTA_TERMINATE, 0, pid) }).ok_or_else(io::Error::last_os_error)?;
+        if unsafe { AssignProcessToJobObject(job, h.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Watches the tree of `pid` (the shell): every process it starts from now on is reported by `next_born`.
+    pub fn watch(&self, pid: u32) -> io::Result<()> {
+        Self::assign(self.watch.0, pid)
+    }
+
+    /// Puts `pid` in the applications box (a process already in it: nothing changes).
+    pub fn adopt(&self, pid: u32) -> io::Result<()> {
+        Self::assign(self.apps.0, pid)
+    }
+
+    /// The next process born in the watched tree; `None` after `ms` milliseconds without one (`u32::MAX` =
+    /// wait as long as it takes: the kernel wakes this, never a timer).
+    pub fn next_born(&self, ms: u32) -> Option<u32> {
+        loop {
+            let (mut msg, mut key, mut ov) = (0u32, 0usize, std::ptr::null_mut());
+            // SAFETY: the port is owned; the three outputs are locals.
+            if unsafe { GetQueuedCompletionStatus(self.port.0, &mut msg, &mut key, &mut ov, ms) } == 0 {
+                return None;
+            }
+            if msg == MSG_NEW_PROCESS {
+                return Some(ov as usize as u32);
+            }
+        }
+    }
+
+    /// Boxes every process of this session run by this user, except `keep` (the shell, the sentinel): the
+    /// processes started before the sentinel, or outside the shell's tree (DESIGN.md section 4). Returns how
+    /// many were boxed. System processes of the session (another account) are never touched.
+    pub fn adopt_session(&self, keep: &[u32]) -> usize {
+        let Some(mine) = my_token_user() else { return 0 };
+        let mut session = 0u32;
+        // SAFETY: a local.
+        if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+            return 0;
+        }
+        let mut n = 0;
+        each_process(|pid, _| {
+            let mut s = u32::MAX;
+            if keep.contains(&pid) || unsafe { ProcessIdToSessionId(pid, &mut s) } == 0 || s != session {
+                return;
+            }
+            let Some(h) = Owned::new(unsafe { OpenProcess(SET_QUOTA_TERMINATE | QUERY_LIMITED, 0, pid) }) else { return };
+            if token_user_matches(h.0, &mine) && unsafe { AssignProcessToJobObject(self.apps.0, h.0) } != 0 {
+                n += 1;
+            }
+        });
+        n
+    }
+}
+
+/// The kernel's low-memory event (`CreateMemoryResourceNotification`): signaled while memory is low, woken by
+/// the kernel, never polled.
+pub struct LowMemory(Owned);
+
+impl LowMemory {
+    pub fn new() -> Option<LowMemory> {
+        // SAFETY: a notification handle owned below (0 = LowMemoryResourceNotification).
+        Owned::new(unsafe { CreateMemoryResourceNotification(0) }).map(LowMemory)
+    }
+
+    /// The opposite event: signaled while memory is plentiful again (1 = HighMemoryResourceNotification).
+    pub fn high() -> Option<LowMemory> {
+        // SAFETY: as above.
+        Owned::new(unsafe { CreateMemoryResourceNotification(1) }).map(LowMemory)
+    }
+
+    /// Blocks until memory is low, or `ms` passed (`u32::MAX` = no limit). `true` = low now.
+    pub fn wait(&self, ms: u32) -> bool {
+        // SAFETY: handle owned.
+        let r = unsafe { WaitForSingleObject(self.0.0, ms) };
+        r != WAIT_TIMEOUT && r == WAIT_OBJECT_0
+    }
+}
+
+/// The system's part now, MB: everything committed that is NOT a process of this session run by this user
+/// (services, drivers, other sessions, a VM, a RAM disk). The planner adds a quarter (`system_reserve_mb`).
+pub fn system_now_mb() -> Option<u64> {
+    let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, total_page_file: 0, avail_page_file: 0, total_virtual: 0, avail_virtual: 0, avail_extended: 0 };
+    // SAFETY: a local of the documented size.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let committed = (m.total_page_file - m.avail_page_file) / MB;
+    Some(committed.saturating_sub(session_private_mb(&[])))
+}
+
+/// Private commit of this user's processes in this session, except `skip`, MB.
+pub fn session_private_mb(skip: &[u32]) -> u64 {
+    let Some(mine) = my_token_user() else { return 0 };
+    let mut session = 0u32;
+    // SAFETY: a local.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return 0;
+    }
+    let mut sum = 0u64;
+    each_process(|pid, _| {
+        let mut s = u32::MAX;
+        if skip.contains(&pid) || unsafe { ProcessIdToSessionId(pid, &mut s) } == 0 || s != session {
+            return;
+        }
+        let Some(h) = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) }) else { return };
+        if !token_user_matches(h.0, &mine) {
+            return;
+        }
+        drop(h);
+        sum += process_private_mb(pid).unwrap_or(0);
+    });
+    sum
+}
+
+/// The shell's measured need, MB: its peak commit (the kernel's), `None` without a shell.
+pub fn shell_need_mb() -> Option<u64> {
+    let pid = shell_pid()?;
+    // SAFETY: handle owned; counters a local of the size given.
+    let h = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) })?;
+    let mut c = MemoryCounters { cb: std::mem::size_of::<MemoryCounters>() as u32, ..Default::default() };
+    (unsafe { K32GetProcessMemoryInfo(h.0, &mut c, c.cb) } != 0).then(|| c.peak_pagefile as u64 / MB)
+}

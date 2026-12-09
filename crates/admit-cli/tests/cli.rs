@@ -69,6 +69,30 @@ fn a_learned_job_measures_itself_and_grows_at_its_ceiling() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// `admit sentinel --plan`: what it would hold, decided from measurements alone, nothing changed; a policy typo
+/// in the machine file is a named refusal; macOS has no box and says so.
+#[test]
+fn the_sentinel_plans_from_measurements_and_refuses_a_typo() {
+    let base = std::env::temp_dir().join(format!("admit-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), "floor-mb 512\nprofile small\nreserve-system 1024\n").unwrap();
+    assert_eq!(admit(&base).args(["sentinel", "x"]).output().unwrap().status.code(), Some(2));
+    let o = admit(&base).args(["sentinel", "--plan"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    if cfg!(target_os = "macos") {
+        assert_eq!(o.status.code(), Some(4), "{said}");
+    } else {
+        assert_eq!(o.status.code(), Some(0), "{said}");
+        assert!(said.contains("profile small") && said.contains("system reserve 1024 MB") && said.contains("applications box"), "{said}");
+    }
+    std::fs::write(base.join("machine.conf"), "profile huge\n").unwrap();
+    let o = admit(&base).args(["sentinel", "--plan"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("profile « huge »"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn me() -> PathBuf {
     std::env::current_exe().unwrap()
 }

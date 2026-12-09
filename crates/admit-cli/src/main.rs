@@ -15,6 +15,8 @@
 //! stderr), 2 = bad usage.
 //! ⚠️ NEVER a second way of deciding: everything goes through `admit::run`; this file only parses and relays.
 
+mod sentinel;
+
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -306,9 +308,10 @@ fn main() -> ExitCode {
             }
         },
         Some("status") => status(),
+        Some("sentinel") => sentinel::main(&args[1..]),
         Some("jobs") => jobs(&args[1..]),
         _ => {
-            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]\n       admit status");
+            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]");
             ExitCode::from(USAGE)
         }
     }

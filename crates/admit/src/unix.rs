@@ -397,3 +397,93 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), St
         Err("waiting for room is not supported on this OS".into())
     }
 }
+
+// ---------------------------------------------------------------- Boxes (DESIGN.md sections 3 and 4)
+
+/// RAM, swap and memory available, MB (Linux /proc/meminfo). macOS: `None` (no box there: DESIGN.md 3).
+pub fn machine_memory() -> Option<(u64, u64, u64)> {
+    let t = fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+    Some((kb("MemTotal:")? / 1024, kb("SwapTotal:").unwrap_or(0) / 1024, kb("MemAvailable:")? / 1024))
+}
+
+/// A battery is present (Linux power supply class).
+pub fn has_battery() -> bool {
+    let Ok(rd) = fs::read_dir("/sys/class/power_supply") else { return false };
+    rd.flatten().any(|e| fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "Battery"))
+}
+
+/// The desktop's shell is a cgroup on Linux (`session.slice`), never one process.
+pub fn shell_pid() -> Option<u32> {
+    None
+}
+
+/// A desktop session runs (a user's `session.slice` exists).
+pub fn has_desktop() -> bool {
+    fs::read_dir("/sys/fs/cgroup/user.slice").is_ok_and(|rd| {
+        rd.flatten().any(|u| fs::read_dir(u.path()).is_ok_and(|r| r.flatten().any(|m| m.path().join("session.slice").exists())))
+    })
+}
+
+/// The system's part now, MB: `system.slice` (services) plus memory no cgroup holds (kernel), i.e. everything
+/// used that is not under `user.slice`.
+pub fn system_now_mb() -> Option<u64> {
+    let (total, _, avail) = machine_memory()?;
+    let user = admit_decide::cgroup_bytes_to_mb(&fs::read_to_string("/sys/fs/cgroup/user.slice/memory.current").ok()?)?;
+    Some(total.saturating_sub(avail).saturating_sub(user))
+}
+
+/// The desktop shell's need: the most any user's `session.slice` ever held, MB.
+pub fn shell_need_mb() -> Option<u64> {
+    let rd = fs::read_dir("/sys/fs/cgroup/user.slice").ok()?;
+    let mut best = None;
+    for u in rd.flatten() {
+        for m in fs::read_dir(u.path()).into_iter().flatten().flatten() {
+            if let Some(v) = fs::read_to_string(m.path().join("session.slice/memory.peak")).ok().and_then(|t| admit_decide::cgroup_bytes_to_mb(&t)) {
+                best = Some(best.map_or(v, |b: u64| b.max(v)));
+            }
+        }
+    }
+    best
+}
+
+/// Sets a slice's memory properties through systemd (`systemctl set-property --runtime`: systemd owns the
+/// cgroup tree; writing its files behind its back is undone at its next reload).
+#[cfg(target_os = "linux")]
+pub fn set_slice(slice: &str, props: &[String]) -> io::Result<()> {
+    let st = std::process::Command::new("systemctl").args(["set-property", "--runtime", slice]).args(props).status()?;
+    if st.success() { Ok(()) } else { Err(io::Error::other(format!("systemctl set-property {slice} {props:?}: {st}"))) }
+}
+
+/// The kernel's memory pressure event (PSI trigger on /proc/pressure/memory): woken when tasks stalled on
+/// memory for `stall_us` within `window_us`, never polled.
+#[cfg(target_os = "linux")]
+pub struct Pressure(fs::File);
+
+#[cfg(target_os = "linux")]
+impl Pressure {
+    pub fn new(stall_us: u64, window_us: u64) -> Option<Pressure> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().read(true).write(true).open("/proc/pressure/memory").ok()?;
+        f.write_all(format!("some {stall_us} {window_us}\0").as_bytes()).ok()?;
+        Some(Pressure(f))
+    }
+
+    /// Blocks until the trigger fires, or `ms` passed (-1 = no limit). `true` = pressure now.
+    pub fn wait(&self, ms: c_int) -> bool {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct PollFd {
+            fd: c_int,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
+        }
+        const POLLPRI: i16 = 2;
+        let mut p = PollFd { fd: self.0.as_raw_fd(), events: POLLPRI, revents: 0 };
+        // SAFETY: one local entry.
+        unsafe { poll(&mut p, 1, ms) > 0 && p.revents & POLLPRI != 0 }
+    }
+}

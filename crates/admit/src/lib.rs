@@ -287,6 +287,48 @@ pub fn write_learned(name: &str, mb: u64) -> io::Result<()> {
     })
 }
 
+/// The machine for the planner: RAM, swap beyond RAM, memory left (MB). `None` = no box on this OS (macOS).
+pub fn machine_memory() -> Option<(u64, u64, u64)> {
+    os::machine_memory()
+}
+
+/// A battery is present (the `laptop` profile).
+pub fn has_battery() -> bool {
+    os::has_battery()
+}
+
+/// The system's part now (what no box of the user holds), MB.
+pub fn system_now_mb() -> Option<u64> {
+    os::system_now_mb()
+}
+
+/// The desktop shell's measured need (its peak), MB.
+pub fn shell_need_mb() -> Option<u64> {
+    os::shell_need_mb()
+}
+
+/// The desktop shell's process when the OS names one (Windows `GetShellWindow`); Linux: a cgroup, `None`.
+pub fn shell_pid() -> Option<u32> {
+    os::shell_pid()
+}
+
+/// A desktop session runs here (Windows: a shell window; Linux: a user's `session.slice`).
+pub fn has_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        os::shell_pid().is_some()
+    }
+    #[cfg(unix)]
+    {
+        os::has_desktop()
+    }
+}
+
+#[cfg(windows)]
+pub use os::{AppsBox, LowMemory};
+#[cfg(target_os = "linux")]
+pub use os::{Pressure, set_slice};
+
 /// Memory the machine can still give, MB (Windows: min(commit left, RAM available); Linux: MemAvailable,
 /// and commit left under strict overcommit; macOS: the kernel's available share). `None` = unreadable.
 pub fn memory_left_mb() -> Option<u64> {
@@ -328,6 +370,26 @@ pub fn running() -> Vec<Running> {
             age_s: fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()),
         })
         .collect()
+}
+
+/// Asks running jobs to give `need_mb` back for a job of rank `asker` (the sentinel under memory pressure,
+/// DESIGN.md section 5 step 3): only jobs that yield AND matter less, the least important first, then the one
+/// that loses the least (its age), the fewest that make room (`plan::unload_choice`). Returns how many were
+/// asked; 0 = nobody (none could make room, never a useless loss). The ask is the same mark `run` writes: a
+/// job's owner sees it through `Hold::asked_to_yield` and starts again once the door lets it back.
+pub fn ask_to_yield(need_mb: u64, asker: u8, who: &str) -> usize {
+    let entries = live_entries(&ledger_dir());
+    let runs: Vec<admit_decide::plan::Running> = entries
+        .iter()
+        .map(|(path, _, e)| admit_decide::plan::Running {
+            rank: e.rank.priority,
+            held_mb: e.max_mb.saturating_add(e.beside_mb),
+            stop_cost_s: fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(u64::MAX, |d| d.as_secs()),
+            can_unload: e.rank.yields,
+        })
+        .collect();
+    let Some(pick) = admit_decide::plan::unload_choice(need_mb, &runs, asker) else { return 0 };
+    pick.iter().filter(|i| write_entry(&yield_mark(&entries[**i].0), &format!("{} {who}\n", me())).is_ok()).count()
 }
 
 /// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.

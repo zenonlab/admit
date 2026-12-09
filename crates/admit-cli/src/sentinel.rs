@@ -1,0 +1,147 @@
+//! `admit sentinel [--plan]`: the one process per session that holds the boxes (DESIGN.md section 4).
+//! `--plan` prints what it would set and changes nothing (safe on any machine, the first thing to run).
+//! 🛑 It never kills: the kernel enforces the caps, the relay asks yielding jobs to give way. It is started and
+//! restarted by the OS service manager (Windows: a logon task of the user, restart on failure; Linux: a systemd
+//! unit; macOS: nothing to hold, the system's own compressor and swap are the guarantee).
+
+use admit::decide::plan::{self, Kind, Policy};
+use std::process::ExitCode;
+
+/// What the sentinel decides for this machine, from measurements only.
+pub struct Plan {
+    pub policy: Policy,
+    pub ram_mb: u64,
+    pub swap_mb: u64,
+    pub reserve_mb: u64,
+    pub shell_mb: u64,
+    pub apps_mb: u64,
+}
+
+/// The shell's share when nothing measured it yet (a first boot): 512 MB.
+const SHELL_FIRST_MB: u64 = 512;
+
+pub fn decide() -> Result<Plan, String> {
+    let settings = admit::settings().map_err(|e| e.to_string())?;
+    let (ram_mb, swap_mb, _) = admit::machine_memory().ok_or("no box on this system (macOS: its own compressor and swap are the guarantee)")?;
+    let detected = plan::detect_profile(ram_mb, admit::has_battery(), admit::has_desktop());
+    let policy = settings.policy(detected)?;
+    let measured = admit::system_now_mb().ok_or("the system's part is unreadable")?;
+    let reserve_mb = policy.reserve_system_mb.unwrap_or_else(|| plan::system_reserve_mb(measured, settings.floor_mb));
+    let shell_mb = admit::shell_need_mb().map_or(SHELL_FIRST_MB, |p| p + p / 4);
+    let apps_mb = plan::box_caps(ram_mb, reserve_mb, shell_mb, 0, policy.cap_of(Kind::Vm), policy.cap_of(Kind::RamDisk))
+        .map_err(|over| format!("the boxes are {over} MB too big for this machine: lower `cap vm|ramdisk` or `reserve-system` in {}", admit::settings_path().display()))?;
+    Ok(Plan { policy, ram_mb, swap_mb, reserve_mb, shell_mb, apps_mb })
+}
+
+pub fn describe(p: &Plan) -> String {
+    format!(
+        "profile {} · RAM {} MB · swap {} MB · system reserve {} MB · shell {} MB · applications box {} MB · lend {}",
+        p.policy.profile.word(),
+        p.ram_mb,
+        p.swap_mb,
+        p.reserve_mb,
+        p.shell_mb,
+        p.apps_mb,
+        if plan::lend_allowed(p.policy.lend, p.swap_mb, cfg!(target_os = "linux")) { "yes" } else { "no" }
+    )
+}
+
+pub fn main(args: &[String]) -> ExitCode {
+    let dry = match args {
+        [] => false,
+        [a] if a == "--plan" => true,
+        _ => {
+            eprintln!("usage: admit sentinel [--plan]");
+            return ExitCode::from(2);
+        }
+    };
+    let p = match decide() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("admit sentinel: {e}");
+            return ExitCode::from(4);
+        }
+    };
+    println!("{}", describe(&p));
+    if dry {
+        return ExitCode::SUCCESS;
+    }
+    hold(&p)
+}
+
+/// Under pressure: the fewest yielding jobs that matter less than what the human uses give back the floor.
+#[cfg(not(target_os = "macos"))]
+fn relieve(p: &Plan) {
+    let rank = p.policy.rank_of(Kind::Interactive);
+    let floor = admit::settings().map_or(admit::decide::DEFAULT_FLOOR_MB, |s| s.floor_mb);
+    let n = admit::ask_to_yield(floor, rank, "admit sentinel: memory low");
+    eprintln!("admit sentinel: memory low, {n} job(s) asked to give way");
+}
+
+#[cfg(windows)]
+fn hold(p: &Plan) -> ExitCode {
+    let bx = match admit::AppsBox::open("Local\\admit-apps", p.apps_mb) {
+        Ok(b) => std::sync::Arc::new(b),
+        Err(e) => {
+            eprintln!("admit sentinel: applications box: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let shell = admit::shell_pid();
+    let mut keep = vec![std::process::id()];
+    keep.extend(shell);
+    if let Some(s) = shell {
+        if let Err(e) = bx.watch(s) {
+            eprintln!("admit sentinel: cannot watch the shell's tree: {e}");
+        }
+    }
+    eprintln!("admit sentinel: {} process(es) boxed", bx.adopt_session(&keep));
+    let born = std::sync::Arc::clone(&bx);
+    std::thread::spawn(move || {
+        while let Some(pid) = born.next_born(u32::MAX) {
+            let _ = born.adopt(pid);
+        }
+    });
+    let (Some(low), Some(high)) = (admit::LowMemory::new(), admit::LowMemory::high()) else {
+        eprintln!("admit sentinel: the kernel's memory events are unavailable");
+        return ExitCode::from(1);
+    };
+    loop {
+        low.wait(u32::MAX);
+        // A process born outside the shell's tree is boxed here at the latest (DESIGN.md section 9).
+        bx.adopt_session(&keep);
+        relieve(p);
+        // The low event stays signaled while memory is low: wait for the kernel's HIGH event before acting
+        // again (no busy loop, no timer).
+        high.wait(u32::MAX);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hold(p: &Plan) -> ExitCode {
+    let user = vec![format!("MemoryMax={}M", p.apps_mb + p.shell_mb), "ManagedOOMMemoryPressure=kill".to_string()];
+    let system = vec![format!("MemoryLow={}M", p.reserve_mb)];
+    for (slice, props) in [("user.slice", &user), ("system.slice", &system)] {
+        if let Err(e) = admit::set_slice(slice, props) {
+            eprintln!("admit sentinel: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    // 150 ms of stall within 1 s: the kernel's own early signal, well before the cap.
+    let Some(pressure) = admit::Pressure::new(150_000, 1_000_000) else {
+        eprintln!("admit sentinel: no PSI on this kernel (/proc/pressure/memory): the boxes hold, nothing is relieved early");
+        loop {
+            std::thread::park();
+        }
+    };
+    loop {
+        if pressure.wait(-1) {
+            relieve(p);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hold(_: &Plan) -> ExitCode {
+    ExitCode::SUCCESS
+}
