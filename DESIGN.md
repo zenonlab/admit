@@ -157,8 +157,10 @@ Built and tested:
   once, `--learn` (measured peak per name, never lowered, grown at the ceiling);
 - the planner (`admit_decide::plan`): caps that fit, measured reserve, curves, `allocate`, `unload_choice`,
   `lend_allowed`, `sized_for_speed`, `safe_cap`, `descendants`, `overdue`, profiles, closed policy keys;
-- `admit sentinel`: Windows applications box holding what the SHELL started (its descendants; Windows' own pieces
-  running as the user, started by services, stay outside: attack "a full box freezes typing"), births boxed
+- `admit sentinel`: Windows boxes holding every program of the user whose image is not in the OS's own directory,
+  with what it started (`plan::boxed`), one box per job family sharing one total (`split_caps`); the shell, the
+  sentinel and the door's own jobs never boxed (Windows' own pieces stay outside: attack "a full box freezes
+  typing"), births boxed
   through the job completion port, low/high memory events, the cap re-planned at each event and never set under
   what the box holds (`safe_cap`: attack "a sentinel starting on a big session fails every program at once");
   Linux `user.slice` cap + oomd + PSI; no systemd = said NOT GUARANTEED; `--plan`; service files;
