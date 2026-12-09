@@ -34,7 +34,11 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 — pinned 2026-12-04
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p admit --test door --locked -q --no-run
+      - run: cargo test -p admit --test door --test boxes --locked -q --no-run
       - run: cargo test -p admit --test door --locked -q -- --test-threads=1
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env ADMIT_REQUIRE_CEILING=1
+      # The boxes (DESIGN.md section 3): a slice capped by systemd holds its processes together, as root.
+      - run: cargo test -p admit --test boxes --locked -q -- --test-threads=1 a_capped_slice_holds_its_processes_together
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env ADMIT_REQUIRE_CEILING=1
