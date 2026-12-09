@@ -35,7 +35,7 @@ fn admit(base: &Path) -> Command {
     c
 }
 
-/// `--learn`: no size written. A job eating 200 MB under a first ceiling of 64 fails AT it, starts again with
+/// `--learn`: no size written. A job eating 600 MB, first sized 4 x 64 = 256 (exploring for speed), fails AT it, starts again with
 /// half more each time until it fits, and the peak is kept for the next run. Windows: the kernel's peak and
 /// ceiling hit are known after the exit (Linux only while the scope lives; macOS has no ceiling).
 #[cfg(windows)]
@@ -53,19 +53,19 @@ fn a_learned_job_measures_itself_and_grows_at_its_ceiling() {
     // Usage: a learned job is named (its key), never sized by hand AND learned again with a fixed size.
     assert_eq!(learn(&["--learn"], "exit:0").0, Some(2), "--learn without --name");
     assert_eq!(learn(&["--max", "64", "--again-at-ceiling"], "exit:0").0, Some(2), "again without --learn");
-    let (code, said) = learn(&["--name", "eater", "--learn", "--again-at-ceiling"], "eat:200");
+    let (code, said) = learn(&["--name", "eater", "--learn", "--again-at-ceiling"], "eat:600");
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains("first run") && said.contains("started again with"), "{said}");
     let kept: u64 = std::fs::read_to_string(base.join("learned").join("eater")).unwrap().trim().parse().unwrap();
-    assert!(kept >= 200, "the measured peak is kept: {kept}");
+    assert!(kept >= 600, "the measured peak is kept: {kept}");
     // The next run asks from what was measured, and fits at once.
-    let (code, said) = learn(&["--name", "eater", "--learn", "--again-at-ceiling"], "eat:200");
+    let (code, said) = learn(&["--name", "eater", "--learn", "--again-at-ceiling"], "eat:600");
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains(&format!("learned peak {kept} MB")) && !said.contains("started again"), "{said}");
     // Without --again-at-ceiling a failure at the ceiling is said, and the next run asks more.
-    let (code, said) = learn(&["--name", "small", "--learn"], "eat:200");
+    let (code, said) = learn(&["--name", "small", "--learn"], "eat:600");
     assert_ne!(code, Some(0));
-    assert!(said.contains("the next run asks 96 MB"), "{said}");
+    assert!(said.contains("the next run asks 384 MB"), "{said}");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -90,6 +90,32 @@ fn the_sentinel_plans_from_measurements_and_refuses_a_typo() {
     let o = admit(&base).args(["sentinel", "--plan"]).output().unwrap();
     assert_eq!(o.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&o.stderr).contains("profile « huge »"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Profile `small`: one heavy job at a time. A second job refused with --no-wait while the first runs, named.
+#[test]
+fn a_small_machine_runs_one_heavy_job_at_a_time() {
+    let base = std::env::temp_dir().join(format!("admit-small-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), "floor-mb 0\nprofile small\n").unwrap();
+    let me = me();
+    let mark = base.join("first");
+    let first = admit(&base).args(["run", "--name", "first", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, format!("yield:{}", mark.display())).spawn().unwrap();
+    for _ in 0..500 {
+        if mark.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let o = admit(&base).args(["run", "--no-wait", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(4), "{said}");
+    assert!(said.contains("one heavy job at a time"), "{said}");
+    let mut first = first;
+    let _ = first.kill();
+    let _ = first.wait();
     let _ = std::fs::remove_dir_all(&base);
 }
 

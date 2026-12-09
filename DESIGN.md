@@ -126,6 +126,34 @@ and does not (stopped by the kernel after a grace) · Linux without systemd (cgr
 - macOS: the guarantee is the system's own (compressor + swap), admit only orders the jobs.
 - The first run of an unseen program has no curve: it starts at `learn-first-mb`.
 
-## 10. Already built
-Admission by addition, kernel ceiling per job, relay by rank and yield, wait on kernel events, WSL units counted
-once, `--learn` (measured peak per name, never lowered, grown at the ceiling).
+## 10. Built, and what is not yet
+Built and tested:
+- admission by addition, kernel ceiling per job, relay by rank and yield, wait on kernel events, WSL units counted
+  once, `--learn` (measured peak per name, never lowered, grown at the ceiling);
+- the planner (`admit_decide::plan`): caps that fit, measured reserve, curves, `allocate`, `unload_choice`,
+  `lend_allowed`, `sized_for_speed`, `safe_cap`, `descendants`, `overdue`, profiles, closed policy keys;
+- `admit sentinel`: Windows applications box holding what the SHELL started (its descendants; Windows' own pieces
+  running as the user, started by services, stay outside: attack "a full box freezes typing"), births boxed
+  through the job completion port, low/high memory events, the cap re-planned at each event and never set under
+  what the box holds (`safe_cap`: attack "a sentinel starting on a big session fails every program at once");
+  Linux `user.slice` cap + oomd + PSI; no systemd = said NOT GUARANTEED; `--plan`; service files;
+- a job asked to give way and still running past `yield-grace` is stopped by the kernel (`enforce_yield`);
+- `admit run --learn` keeps a time-per-memory curve per name and starts the job at the size that makes it
+  fastest within the free room (`sized_for_speed`): memory that buys speed is taken, memory that buys nothing
+  is not;
+- profile `small`: one heavy job at a time (`admit run` waits, the refusal names it).
+Tested on the real OS: the shell survives a full box (Windows); a capped slice holds its processes, a RAM file
+system and a fork bomb together (Linux, root CI job).
+
+Decided for a Windows machine with a dynamic RAM disk and WSL (applying sections 3 and 6): the RAM disk is
+kept (its growth comes from builds, already counted by their `beside_mb`), WSL keeps its hypervisor cap and
+returns freed memory (`autoMemoryReclaim`, WSL's default `dropCache`): both live in the system's measured part,
+re-measured at every memory event.
+
+Not built yet (each one a task, none dropped):
+1. Unload and reload by kind: an AI unloading its model, a VM saving its state (`unload-to-disk`, write budget).
+2. Profiles acting on running work: `gamer`/`laptop` pausing background work while a full-screen foreground
+   runs (needs the OS's foreground and power events), `notify` as a desktop notification, `user` weights on
+   servers.
+3. Linux without systemd: cgroup v2 written directly (today: said NOT GUARANTEED).
+4. Tests on a disposable session for: processes started before the sentinel, elevated processes, two sessions.

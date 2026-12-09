@@ -15,6 +15,8 @@ pub struct Plan {
     pub reserve_mb: u64,
     pub shell_mb: u64,
     pub apps_mb: u64,
+    /// The session held more than its planned share: the cap was raised to its use + the floor (`safe_cap`).
+    pub raised: bool,
 }
 
 /// The shell's share when nothing measured it yet (a first boot): 512 MB.
@@ -28,9 +30,10 @@ pub fn decide() -> Result<Plan, String> {
     let measured = admit::system_now_mb().ok_or("the system's part is unreadable")?;
     let reserve_mb = policy.reserve_system_mb.unwrap_or_else(|| plan::system_reserve_mb(measured, settings.floor_mb));
     let shell_mb = admit::shell_need_mb().map_or(SHELL_FIRST_MB, |p| p + p / 4);
-    let apps_mb = plan::box_caps(ram_mb, reserve_mb, shell_mb, 0, policy.cap_of(Kind::Vm), policy.cap_of(Kind::RamDisk))
+    let planned = plan::box_caps(ram_mb, reserve_mb, shell_mb, 0, policy.cap_of(Kind::Vm), policy.cap_of(Kind::RamDisk))
         .map_err(|over| format!("the boxes are {over} MB too big for this machine: lower `cap vm|ramdisk` or `reserve-system` in {}", admit::settings_path().display()))?;
-    Ok(Plan { policy, ram_mb, swap_mb, reserve_mb, shell_mb, apps_mb })
+    let (apps_mb, raised) = plan::safe_cap(planned, admit::session_now_mb().unwrap_or(0), settings.floor_mb);
+    Ok(Plan { policy, ram_mb, swap_mb, reserve_mb, shell_mb, apps_mb, raised })
 }
 
 pub fn describe(p: &Plan) -> String {
@@ -43,7 +46,7 @@ pub fn describe(p: &Plan) -> String {
         p.shell_mb,
         p.apps_mb,
         if plan::lend_allowed(p.policy.lend, p.swap_mb, cfg!(target_os = "linux")) { "yes" } else { "no" }
-    )
+    ) + if p.raised { " · RAISED to what the session holds + the floor (the session is bigger than its share now)" } else { "" }
 }
 
 pub fn main(args: &[String]) -> ExitCode {
@@ -74,8 +77,9 @@ pub fn main(args: &[String]) -> ExitCode {
 fn relieve(p: &Plan) {
     let rank = p.policy.rank_of(Kind::Interactive);
     let floor = admit::settings().map_or(admit::decide::DEFAULT_FLOOR_MB, |s| s.floor_mb);
+    let stopped = admit::enforce_yield(p.policy.yield_grace_s);
     let n = admit::ask_to_yield(floor, rank, "admit sentinel: memory low");
-    eprintln!("admit sentinel: memory low, {n} job(s) asked to give way");
+    eprintln!("admit sentinel: memory low, {n} job(s) asked to give way, {stopped} stopped (asked more than {} s ago)", p.policy.yield_grace_s);
 }
 
 #[cfg(windows)]
@@ -95,7 +99,11 @@ fn hold(p: &Plan) -> ExitCode {
             eprintln!("admit sentinel: cannot watch the shell's tree: {e}");
         }
     }
-    eprintln!("admit sentinel: {} process(es) boxed", bx.adopt_session(&keep));
+    let Some(root) = shell else {
+        eprintln!("admit sentinel: no desktop shell in this session: nothing to box");
+        return ExitCode::from(1);
+    };
+    eprintln!("admit sentinel: {} process(es) boxed", bx.adopt_tree(root, &keep));
     let born = std::sync::Arc::clone(&bx);
     std::thread::spawn(move || {
         while let Some(pid) = born.next_born(u32::MAX) {
@@ -109,11 +117,28 @@ fn hold(p: &Plan) -> ExitCode {
     loop {
         low.wait(u32::MAX);
         // A process born outside the shell's tree is boxed here at the latest (DESIGN.md section 9).
-        bx.adopt_session(&keep);
+        bx.adopt_tree(root, &keep);
         relieve(p);
+        replan(&bx);
         // The low event stays signaled while memory is low: wait for the kernel's HIGH event before acting
         // again (no busy loop, no timer).
         high.wait(u32::MAX);
+        replan(&bx);
+    }
+}
+
+/// The system's part and the session's use move (a VM grows, a RAM disk empties): the cap follows them at every
+/// memory event, never on a timer.
+#[cfg(windows)]
+fn replan(bx: &admit::AppsBox) {
+    match decide() {
+        Ok(p) => {
+            if let Err(e) = bx.set_cap(p.apps_mb) {
+                eprintln!("admit sentinel: cap {}: {e}", p.apps_mb);
+            }
+            println!("{}", describe(&p));
+        }
+        Err(e) => eprintln!("admit sentinel: {e}"),
     }
 }
 
@@ -121,11 +146,16 @@ fn hold(p: &Plan) -> ExitCode {
 fn hold(p: &Plan) -> ExitCode {
     let user = vec![format!("MemoryMax={}M", p.apps_mb + p.shell_mb), "ManagedOOMMemoryPressure=kill".to_string()];
     let system = vec![format!("MemoryLow={}M", p.reserve_mb)];
-    for (slice, props) in [("user.slice", &user), ("system.slice", &system)] {
-        if let Err(e) = admit::set_slice(slice, props) {
-            eprintln!("admit sentinel: {e}");
-            return ExitCode::from(1);
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        for (slice, props) in [("user.slice", &user), ("system.slice", &system)] {
+            if let Err(e) = admit::set_slice(slice, props) {
+                eprintln!("admit sentinel: {e}");
+                return ExitCode::from(1);
+            }
         }
+    } else {
+        // Said, never silent (DESIGN.md section 8): without systemd nobody owns the users' cgroups here.
+        eprintln!("admit sentinel: NOT GUARANTEED: no systemd on this machine, no box is held; pressure relief only");
     }
     // 150 ms of stall within 1 s: the kernel's own early signal, well before the cap.
     let Some(pressure) = admit::Pressure::new(150_000, 1_000_000) else {
@@ -137,6 +167,10 @@ fn hold(p: &Plan) -> ExitCode {
     loop {
         if pressure.wait(-1) {
             relieve(p);
+            if let Ok(n) = decide() {
+                let _ = admit::set_slice("user.slice", &[format!("MemoryMax={}M", n.apps_mb + n.shell_mb)]);
+                println!("{}", describe(&n));
+            }
         }
     }
 }

@@ -309,6 +309,17 @@ fn each_process(mut f: impl FnMut(u32, &str)) {
     }
 }
 
+fn each_process_parent(mut f: impl FnMut(u32, u32)) {
+    // SAFETY: as in each_process.
+    let Some(snap) = Owned::new(unsafe { CreateToolhelp32Snapshot(2, 0) }) else { return };
+    let mut e = ProcessEntry32W { size: std::mem::size_of::<ProcessEntry32W>() as u32, usage: 0, pid: 0, heap: 0, module: 0, threads: 0, parent: 0, pri: 0, flags: 0, exe: [0; 260] };
+    let mut ok = unsafe { Process32FirstW(snap.0, &mut e) } != 0;
+    while ok {
+        f(e.pid, e.parent);
+        ok = unsafe { Process32NextW(snap.0, &mut e) } != 0;
+    }
+}
+
 fn process_private_mb(pid: u32) -> Option<u64> {
     // SAFETY: handle owned; counters a local of the size given.
     let h = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) })?;
@@ -752,9 +763,26 @@ impl AppsBox {
         }
     }
 
-    /// Boxes every process of this session run by this user, except `keep` (the shell, the sentinel): the
-    /// processes started before the sentinel, or outside the shell's tree (DESIGN.md section 4). Returns how
-    /// many were boxed. System processes of the session (another account) are never touched.
+    /// Boxes every process the shell `root` started (its descendants, `plan::descendants`), except `keep`: the
+    /// ones started before the sentinel. Windows' own pieces running as the user (started by services) and other
+    /// accounts' processes are never touched. Returns how many were boxed.
+    pub fn adopt_tree(&self, root: u32, keep: &[u32]) -> usize {
+        let mut procs = Vec::new();
+        each_process_parent(|pid, parent| procs.push((pid, parent, start_time(pid).unwrap_or(u64::MAX))));
+        let tree = admit_decide::plan::descendants(&procs, root);
+        let Some(mine) = my_token_user() else { return 0 };
+        tree.into_iter()
+            .filter(|pid| !keep.contains(pid))
+            .filter(|pid| {
+                let Some(h) = Owned::new(unsafe { OpenProcess(SET_QUOTA_TERMINATE | QUERY_LIMITED, 0, *pid) }) else { return false };
+                // SAFETY: handle owned; assigning only adds the process to the job.
+                token_user_matches(h.0, &mine) && unsafe { AssignProcessToJobObject(self.apps.0, h.0) } != 0
+            })
+            .count()
+    }
+
+    /// Boxes every process of this session run by this user, except `keep`. 🛑 NOT for the sentinel: it boxes
+    /// Windows' own pieces running as the user too (use `adopt_tree`). Kept for a machine without a shell.
     pub fn adopt_session(&self, keep: &[u32]) -> usize {
         let Some(mine) = my_token_user() else { return 0 };
         let mut session = 0u32;
@@ -775,6 +803,24 @@ impl AppsBox {
         });
         n
     }
+}
+
+unsafe extern "system" {
+    fn TerminateJobObject(j: HANDLE, code: u32) -> i32;
+}
+
+/// Stops a ledger job: its whole job object (the name the ledger keeps), else its process.
+pub fn stop_job(pid: u32, key: Option<&str>) -> bool {
+    const JOB_TERMINATE: u32 = 0x0008;
+    if let Some(k) = key {
+        // SAFETY: a handle owned below; name NUL-terminated.
+        if let Some(j) = Owned::new(unsafe { OpenJobObjectW(JOB_TERMINATE, 0, wide(OsStr::new(k)).as_ptr()) }) {
+            return unsafe { TerminateJobObject(j.0, 137) } != 0;
+        }
+    }
+    let Some(h) = Owned::new(unsafe { OpenProcess(0x0001, 0, pid) }) else { return false };
+    // SAFETY: handle owned.
+    unsafe { TerminateProcess(h.0, 137) != 0 }
 }
 
 /// The kernel's low-memory event (`CreateMemoryResourceNotification`): signaled while memory is low, woken by
@@ -811,6 +857,11 @@ pub fn system_now_mb() -> Option<u64> {
     }
     let committed = (m.total_page_file - m.avail_page_file) / MB;
     Some(committed.saturating_sub(session_private_mb(&[])))
+}
+
+/// What this session's user processes hold now (private commit), MB.
+pub fn session_now_mb() -> Option<u64> {
+    Some(session_private_mb(&[]))
 }
 
 /// Private commit of this user's processes in this session, except `skip`, MB.

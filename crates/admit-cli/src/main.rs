@@ -154,7 +154,21 @@ fn run(a: &Args) -> ExitCode {
     let mut again = 0;
     'start: loop {
     let cap = (a.max_mb > 0).then_some(a.max_mb);
-    let max_mb = if a.learn { admit::decide::learned_ceiling(known, first_mb, cap) } else { a.max_mb };
+    let base = if a.learn { admit::decide::learned_ceiling(known, first_mb, cap) } else { a.max_mb };
+    let mut curve = if a.learn { admit::read_curve(&a.name) } else { admit::decide::plan::Curve::default() };
+    // Memory that buys speed is taken, up to 4 times its need (or the cap) and what is free beyond the floor.
+    let max_mb = if a.learn {
+        let s = admit::settings().unwrap_or_default();
+        let min_gain = admit::machine_memory()
+            .map(|(ram, _, _)| admit::decide::plan::detect_profile(ram, admit::has_battery(), admit::has_desktop()))
+            .and_then(|d| s.policy(d).ok())
+            .map_or(1.0, |p| p.min_gain_s_per_gb);
+        let room = admit::memory_left_mb().unwrap_or(0).saturating_sub(s.floor_mb);
+        admit::decide::plan::sized_for_speed(base, cap.unwrap_or(base.saturating_mul(4)), room, &curve, a.priority, min_gain)
+    } else {
+        a.max_mb
+    };
+    let started = std::time::Instant::now();
     if a.learn {
         match known {
             Some(k) => eprintln!("admit: {}: ceiling {max_mb} MB (learned peak {k} MB)", a.name),
@@ -218,6 +232,10 @@ fn run(a: &Args) -> ExitCode {
                     drop(hold);
                     let _ = waiter.join();
                     if a.learn {
+                        if code == 0 && !hit {
+                            curve.learn(max_mb, started.elapsed().as_secs_f64());
+                            let _ = admit::write_curve(&a.name, &curve);
+                        }
                         let learned = admit::decide::learned_after(known, peak, hit, max_mb);
                         if learned != known {
                             if let Some(l) = learned {

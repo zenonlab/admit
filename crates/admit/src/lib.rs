@@ -302,6 +302,11 @@ pub fn system_now_mb() -> Option<u64> {
     os::system_now_mb()
 }
 
+/// What the user's processes hold now (the applications box's present use), MB.
+pub fn session_now_mb() -> Option<u64> {
+    os::session_now_mb()
+}
+
 /// The desktop shell's measured need (its peak), MB.
 pub fn shell_need_mb() -> Option<u64> {
     os::shell_need_mb()
@@ -328,6 +333,26 @@ pub fn has_desktop() -> bool {
 pub use os::{AppsBox, LowMemory};
 #[cfg(target_os = "linux")]
 pub use os::{Pressure, set_slice};
+
+/// The time-per-memory curve learned for `name` (DESIGN.md section 6), beside its peak: `<name>.curve`.
+pub fn read_curve(name: &str) -> admit_decide::plan::Curve {
+    if !admit_decide::learned_name_ok(name) {
+        return admit_decide::plan::Curve::default();
+    }
+    fs::read_to_string(learned_dir().join(format!("{name}.curve"))).map(|t| admit_decide::plan::Curve::from_line(&t)).unwrap_or_default()
+}
+
+/// Keeps the curve of `name` (bounded: at most 16 points, `Curve::learn`), written whole.
+pub fn write_curve(name: &str, c: &admit_decide::plan::Curve) -> io::Result<()> {
+    if !admit_decide::learned_name_ok(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("learned job name « {name} »")));
+    }
+    let dir = learned_dir();
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!(".{name}.curve.{}", std::process::id()));
+    fs::write(&tmp, c.to_line() + "\n")?;
+    fs::rename(&tmp, dir.join(format!("{name}.curve")))
+}
 
 /// Memory the machine can still give, MB (Windows: min(commit left, RAM available); Linux: MemAvailable,
 /// and commit left under strict overcommit; macOS: the kernel's available share). `None` = unreadable.
@@ -390,6 +415,19 @@ pub fn ask_to_yield(need_mb: u64, asker: u8, who: &str) -> usize {
         .collect();
     let Some(pick) = admit_decide::plan::unload_choice(need_mb, &runs, asker) else { return 0 };
     pick.iter().filter(|i| write_entry(&yield_mark(&entries[**i].0), &format!("{} {who}\n", me())).is_ok()).count()
+}
+
+/// Stops, through the kernel, every job asked to give way more than `grace_s` seconds ago that still runs (it
+/// promised `yields` and did not keep it: DESIGN.md section 8). Returns how many were stopped.
+pub fn enforce_yield(grace_s: u64) -> usize {
+    live_entries(&ledger_dir())
+        .into_iter()
+        .filter(|(path, _, e)| {
+            let asked = fs::metadata(yield_mark(path)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
+            e.rank.yields && admit_decide::plan::overdue(asked, grace_s)
+        })
+        .filter(|(_, pid, e)| os::stop_job(*pid, e.key.as_deref()))
+        .count()
 }
 
 /// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
@@ -459,6 +497,10 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
     let mut configure = Some(configure);
     let mut claim = Claim(None);
+    let one_at_a_time = machine_memory()
+        .map(|(ram, _, _)| admit_decide::plan::detect_profile(ram, has_battery(), has_desktop()))
+        .and_then(|d| settings.policy(d).ok())
+        .is_some_and(|p| p.one_heavy_at_a_time);
     // Running jobs this request asked to give way (their marks are withdrawn if it starts without them).
     let mut asked: Vec<PathBuf> = Vec::new();
     loop {
@@ -471,6 +513,12 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         // A more important request waits: its claim goes when it starts or gives up, a change worth waiting for.
         let claimed = !above.is_empty();
         held.extend(above);
+        // Profile `small` (one heavy job at a time: two jobs thrashing each other on a small machine finish later
+        // than one after the other, DESIGN.md section 5): any running job holds the whole room, so this one
+        // waits for it like for any holder.
+        if one_at_a_time && !entries.is_empty() {
+            held.push(Held { name: "one heavy job at a time (profile small)".into(), max_mb: u64::MAX / 4, used_mb: Some(0) });
+        }
         let left = memory_left_mb();
         // The beside part is fixed: what is left for the ceiling is the room minus it.
         let room = left.map(|l| l.saturating_sub(req.beside_mb));

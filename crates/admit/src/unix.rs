@@ -413,6 +413,23 @@ pub fn has_battery() -> bool {
     rd.flatten().any(|e| fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "Battery"))
 }
 
+/// Stops a ledger job: its whole systemd scope (the unit the ledger keeps), else its process.
+pub fn stop_job(pid: u32, key: Option<&str>) -> bool {
+    if let Some(k) = key.filter(|k| !k.is_empty()) {
+        let unit = format!("{k}.scope");
+        let mut c = Command::new("systemctl");
+        // SAFETY: plain value.
+        if unsafe { geteuid() } != 0 {
+            c.arg("--user");
+        }
+        if c.args(["kill", "--signal=SIGKILL", &unit]).status().is_ok_and(|s| s.success()) {
+            return true;
+        }
+    }
+    // SAFETY: a signal to one pid the ledger names (alive: checked by live_entries).
+    unsafe { kill(pid as c_int, 9) == 0 }
+}
+
 /// The desktop's shell is a cgroup on Linux (`session.slice`), never one process.
 pub fn shell_pid() -> Option<u32> {
     None
@@ -431,6 +448,11 @@ pub fn system_now_mb() -> Option<u64> {
     let (total, _, avail) = machine_memory()?;
     let user = admit_decide::cgroup_bytes_to_mb(&fs::read_to_string("/sys/fs/cgroup/user.slice/memory.current").ok()?)?;
     Some(total.saturating_sub(avail).saturating_sub(user))
+}
+
+/// What the users' processes hold now (`user.slice`), MB.
+pub fn session_now_mb() -> Option<u64> {
+    admit_decide::cgroup_bytes_to_mb(&fs::read_to_string("/sys/fs/cgroup/user.slice/memory.current").ok()?)
 }
 
 /// The desktop shell's need: the most any user's `session.slice` ever held, MB.
