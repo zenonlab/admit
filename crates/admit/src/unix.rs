@@ -79,6 +79,24 @@ mod mac {
         let ok = unsafe { sysctlbyname(name.as_ptr(), (&mut v as *mut T).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
         (ok && len == std::mem::size_of::<T>()).then_some(v)
     }
+    /// `vm.swapusage` (sys/sysctl.h `struct xsw_usage`).
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct SwapUsage {
+        total: u64,
+        avail: u64,
+        used: u64,
+        pagesize: u32,
+        encrypted: c_int,
+    }
+
+    /// RAM, swap and what is left, MB (`hw.memsize`, `vm.swapusage`, `available_mb`).
+    pub fn machine_mb() -> Option<(u64, u64, u64)> {
+        let total: u64 = read(c"hw.memsize")?;
+        let swap = read::<SwapUsage>(c"vm.swapusage").map_or(0, |s| s.total / (1024 * 1024));
+        Some((total / (1024 * 1024), swap, available_mb()?))
+    }
+
     /// Physical memory times the share the kernel counts available (`kern.memorystatus_level`, 0-100, the
     /// figure macOS's own `memory_pressure` reports: free + reclaimable).
     pub fn available_mb() -> Option<u64> {
@@ -402,9 +420,16 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), St
 
 /// RAM, swap and memory available, MB (Linux /proc/meminfo). macOS: `None` (no box there: DESIGN.md 3).
 pub fn machine_memory() -> Option<(u64, u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::machine_mb()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     let t = fs::read_to_string("/proc/meminfo").ok()?;
     let kb = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
     Some((kb("MemTotal:")? / 1024, kb("SwapTotal:").unwrap_or(0) / 1024, kb("MemAvailable:")? / 1024))
+    }
 }
 
 /// A battery is present (Linux power supply class).

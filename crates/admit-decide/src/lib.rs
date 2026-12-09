@@ -105,6 +105,13 @@ impl Settings {
         let l: Vec<(usize, Vec<&str>)> = self.policy_lines.iter().map(|(n, w)| (*n, w.iter().map(String::as_str).collect())).collect();
         plan::parse_policy(&l, detected)
     }
+
+    /// The policy for this machine: `ram_mb` None = the machine could not be read (then the detected profile is
+    /// desktop), and a profile WRITTEN in the file still applies. A bad file: None.
+    pub fn policy_for(&self, ram_mb: Option<u64>, battery: bool, desktop: bool) -> Option<plan::Policy> {
+        let detected = ram_mb.map_or(plan::Profile::Desktop, |r| plan::detect_profile(r, battery, desktop));
+        self.policy(detected).ok()
+    }
 }
 
 /// The floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
@@ -585,5 +592,19 @@ mod tests {
         assert_eq!(parse_ledger_line("12 key"), None);
         assert_eq!(parse_ledger_name("1234-998877"), Some((1234, 998_877)));
         assert_eq!(parse_ledger_name("1234"), None);
+    }
+}
+
+#[cfg(test)]
+mod policy_for_tests {
+    use super::*;
+
+    #[test]
+    fn a_written_profile_applies_even_when_the_machine_cannot_be_read() {
+        let s = parse_settings("profile small\n").unwrap();
+        assert!(s.policy_for(None, false, true).is_some_and(|p| p.one_heavy_at_a_time), "macOS had no reader: `profile small` was ignored");
+        assert!(s.policy_for(Some(32768), false, true).is_some_and(|p| p.one_heavy_at_a_time));
+        let none = parse_settings("").unwrap();
+        assert!(none.policy_for(None, false, true).is_some_and(|p| !p.one_heavy_at_a_time));
     }
 }

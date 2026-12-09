@@ -503,10 +503,8 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
     let mut configure = Some(configure);
     let mut claim = Claim(None);
-    let one_at_a_time = machine_memory()
-        .map(|(ram, _, _)| admit_decide::plan::detect_profile(ram, has_battery(), has_desktop()))
-        .and_then(|d| settings.policy(d).ok())
-        .is_some_and(|p| p.one_heavy_at_a_time);
+    // The machine unread: a profile written in machine.conf still applies (`Settings::policy_for`).
+    let one_at_a_time = settings.policy_for(machine_memory().map(|m| m.0), has_battery(), has_desktop()).is_some_and(|p| p.one_heavy_at_a_time);
     // Running jobs this request asked to give way (their marks are withdrawn if it starts without them).
     let mut asked: Vec<PathBuf> = Vec::new();
     loop {
