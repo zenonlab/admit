@@ -530,6 +530,49 @@ pub fn box_caps(ram_mb: u64, reserve_mb: u64, shell_mb: u64, session_mb: u64, vm
     Ok(ram_mb - reserve_mb - fixed.iter().sum::<u64>())
 }
 
+/// The caps of several boxes sharing ONE total (DESIGN.md section 3: on Windows a program already in a job of
+/// its own can only join a box nested in that job, so the applications are held by one box per family).
+/// Returns (cap, notify_at) per box. Any ONE family may take all the free room (`use + free`), never more: a
+/// fixed share per family made a normal program fail with room left (34 families measured on one desktop).
+/// `notify_at` = use + half the free room: the kernel warns the sentinel there and the room is split again, so
+/// a runaway program halves the room at each warning and is stopped when none is left. Boxes holding more
+/// than the total keep what they hold (never capped under use).
+pub fn split_caps(total: u64, uses: &[u64]) -> Vec<(u64, u64)> {
+    let free = total.saturating_sub(uses.iter().sum());
+    uses.iter().map(|&u| (u + free, u + free / 2)).collect()
+}
+
+/// What the applications box takes (DESIGN.md section 3): the shell's descendants, AND every other process
+/// whose program is not one of the operating system's own (`os_own`: its image lives in the OS's directory,
+/// asked of the OS, never a list of names; unknown = the OS's, outside, the safe side for typing). Attack
+/// measured on a real desktop: the terminal, the AI client and the browser were NOT the shell's descendants
+/// (started by a system broker, or their parent had exited) and the box held 279 MB of ~8 GB of applications.
+/// The shell itself is never boxed. Only processes of the same user are boxed (checked by the caller).
+pub fn boxed(procs: &[(u32, u32, u64)], root: u32, os_own: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut out = descendants(procs, root);
+    for &(pid, _, _) in procs {
+        if pid != root && pid != 0 && !out.contains(&pid) && !os_own(pid) {
+            out.push(pid);
+        }
+    }
+    // What a boxed program started is boxed too (a command shell in a terminal), as the kernel does for every
+    // birth after adoption. A child started before its parent is a reused pid, never a child. Bounded passes:
+    // N processes x 64 levels (a few hundred processes on a desktop).
+    let born = |pid: u32| procs.iter().find(|p| p.0 == pid).map_or(u64::MAX, |p| p.2);
+    for _ in 0..64 {
+        let before = out.len();
+        for &(pid, parent, start) in procs {
+            if pid != root && parent != pid && !out.contains(&pid) && out.contains(&parent) && born(parent) <= start {
+                out.push(pid);
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
 /// The processes descending from `root` (the desktop shell): what the user started. Attack (DESIGN.md section 3):
 /// boxing the whole session also boxed Windows' own pieces running as the user (keyboard input, start menu),
 /// started by services, never by the shell; a full box could then freeze typing. `procs` = (pid, parent pid,
@@ -607,6 +650,35 @@ mod plan_tests {
         d.sort();
         assert_eq!(d, vec![20, 30]);
         assert!(descendants(&p, 99).is_empty());
+    }
+
+    #[test]
+    fn an_application_not_started_by_the_shell_is_boxed_the_systems_pieces_never() {
+        // 10 = shell; 20 = terminal started by a system broker (5); 30 = browser whose parent exited (77);
+        // 40 = input service (the OS's own program, started by 5); 50 = a command shell (the OS's program)
+        // started by the shell: a descendant, boxed.
+        // 60 = a command shell (the OS's program) started by the terminal: boxed with it; 70 = an OS program whose
+        // "parent" 20 started after it: a reused pid, outside.
+        let p = [(10, 1, 100), (5, 1, 10), (20, 5, 110), (30, 77, 120), (40, 5, 90), (50, 10, 130), (60, 20, 140), (70, 20, 105)];
+        let os = |pid: u32| matches!(pid, 1 | 5 | 10 | 40 | 50 | 60 | 70);
+        let mut b = boxed(&p, 10, os);
+        b.sort();
+        assert_eq!(b, vec![20, 30, 50, 60]);
+        assert!(!boxed(&p, 10, |_| true).contains(&40), "unknown = the OS's own: never boxed");
+    }
+
+    #[test]
+    fn boxes_of_several_families_share_one_total_and_any_one_may_take_the_free_room() {
+        assert_eq!(split_caps(1000, &[100, 200, 100]), vec![(700, 400), (800, 500), (700, 400)]);
+        assert_eq!(split_caps(1000, &[700, 600]), vec![(700, 700), (600, 600)], "over the total: never under use");
+        assert!(split_caps(1000, &[]).is_empty());
+        for t in [0u64, 1, 7, 999, 1001] {
+            let uses = [3u64, 5, 11];
+            for (c, u) in split_caps(t, &uses).iter().zip(uses) {
+                assert!(c.0 >= u && c.1 >= u && c.1 <= c.0, "{t} {c:?}");
+                assert!(c.0 <= t.max(19) - (19 - u).min(t.max(19)), "one family never passes the total: {t} {c:?}");
+            }
+        }
     }
 
     #[test]

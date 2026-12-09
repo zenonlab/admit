@@ -50,6 +50,35 @@ fn role() {
             std::thread::sleep(std::time::Duration::from_millis(500));
             std::process::exit(i32::from(v[v.len() / 2] != 1));
         }
+        // Waits, then eats MB: exits 0 only if the memory was given (time for the test to box it first).
+        Ok(r) if r.starts_with("late:") => {
+            let mut p = r[5..].split(':');
+            std::thread::sleep(std::time::Duration::from_millis(p.next().unwrap().parse().unwrap()));
+            let v = vec![1u8; p.next().unwrap().parse::<usize>().unwrap() << 20];
+            std::process::exit(i32::from(v[v.len() / 2] != 1));
+        }
+        // A runaway: waits DELAY ms, grows by CHUNK MB (touched) until refused or MAX MB, prints what it got.
+        Ok(r) if r.starts_with("grow:") => {
+            let mut p = r[5..].split(':');
+            std::thread::sleep(std::time::Duration::from_millis(p.next().unwrap().parse().unwrap()));
+            let chunk: usize = p.next().unwrap().parse().unwrap();
+            let max: usize = p.next().unwrap().parse().unwrap();
+            let mut held: Vec<Vec<u8>> = Vec::new();
+            while held.len() * chunk < max {
+                let mut v: Vec<u8> = Vec::new();
+                if v.try_reserve_exact(chunk << 20).is_err() {
+                    break;
+                }
+                // SAFETY: the capacity was just reserved; bytes written before the length covers them (a memset: fast even unoptimized).
+                unsafe {
+                    std::ptr::write_bytes(v.as_mut_ptr(), 1, chunk << 20);
+                    v.set_len(chunk << 20);
+                }
+                held.push(v);
+            }
+            println!("grew {} MB", held.len() * chunk);
+            std::process::exit(0);
+        }
         Ok(r) if r.starts_with("shell:") => {
             let mut p = r[6..].split(':');
             let wait: u64 = p.next().unwrap().parse().unwrap();
@@ -84,12 +113,84 @@ fn a_full_box_stops_its_program_never_the_shell() {
         }
         n
     });
+    // The kernel reports the shell itself on the port when it is watched: it must never be boxed.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!bx.holds(shell.id()), "the shell was boxed (the kernel reports it as born when watched)");
     let st = shell.wait().unwrap();
     assert_eq!(st.code(), Some(0), "0 = the eater was stopped by the box and the shell lived on; 3 = the eater was never boxed");
     assert!(t.join().unwrap() >= 1, "the kernel reported the eater's birth");
     assert!(bx.peak_mb().unwrap() >= 96, "the box reached its cap: {:?}", bx.peak_mb());
     // The cap moves live.
     bx.set_cap(512).unwrap();
+}
+
+/// Attack measured on a real desktop: a kernel object's name dies with its last handle, so a restarted sentinel
+/// lost its boxes (they lived on with stale caps). The shell keeps a copy of each handle: a second sentinel
+/// (the first one gone) reopens the same boxes by name.
+#[cfg(windows)]
+#[test]
+fn a_restarted_sentinel_finds_its_boxes_again() {
+    let name = format!("Local\\admit-restart-test-{}", std::process::id());
+    let mut shell = role_cmd("late:3000:1").spawn().unwrap();
+    let mut app = role_cmd("late:3000:1").spawn().unwrap();
+    {
+        let first = admit::AppsBox::open(&name, 256).unwrap();
+        first.watch(shell.id()).unwrap();
+        first.adopt(app.id()).unwrap();
+        assert!(first.holds(app.id()));
+    }
+    let second = admit::AppsBox::open(&name, 256).unwrap();
+    assert!(second.holds(app.id()), "the box was lost with the first sentinel's handles");
+    let _ = app.kill();
+    let _ = shell.kill();
+    let _ = (app.wait(), shell.wait());
+}
+
+/// Attack measured on a real desktop (DESIGN.md section 3): the terminal, the AI client and the browser were each
+/// already in a job of their own, and Windows refuses them a box that already holds other programs. A program in
+/// a foreign job is boxed in a box nested in ITS job, under the same shared total.
+#[cfg(windows)]
+#[test]
+fn a_program_already_in_a_job_of_its_own_is_boxed_in_its_family() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attr: *mut std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
+        fn AssignProcessToJobObject(job: *mut std::ffi::c_void, p: *mut std::ffi::c_void) -> i32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+    use std::os::windows::io::AsRawHandle;
+    let name = format!("Local\\admit-family-test-{}", std::process::id());
+    let bx = admit::AppsBox::open(&name, 96).unwrap();
+    // Small first: it fits; then the same family asks more than the total.
+    for (mb, fits) in [(16, true), (300, false)] {
+        let mut child = role_cmd(&format!("late:600:{mb}")).spawn().unwrap();
+        // SAFETY: an unnamed job of this test; the child's handle lives as long as `child`.
+        let foreign = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!foreign.is_null());
+        assert_ne!(unsafe { AssignProcessToJobObject(foreign, child.as_raw_handle().cast()) }, 0, "the program's own job");
+        bx.adopt(child.id()).expect("boxed in a box nested in its own job");
+        assert_eq!(child.wait().unwrap().success(), fits, "{mb} MB under a shared total of 96");
+        unsafe { CloseHandle(foreign) };
+    }
+    assert!(bx.peak_mb().unwrap() >= 16);
+}
+
+/// A runaway growing in small steps (the real case: a leak, a tab, a build) is stopped at the shared total, not
+/// before: the kernel warns halfway, the room is split again, until none is left (`plan::split_caps`).
+#[cfg(windows)]
+#[test]
+fn a_runaway_family_grows_to_the_shared_total_and_no_further() {
+    let name = format!("Local\\admit-runaway-test-{}", std::process::id());
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, 512).unwrap());
+    let events = std::sync::Arc::clone(&bx);
+    // The port's warnings are served while the runaway grows (the sentinel's thread does this).
+    std::thread::spawn(move || while events.next_born(3_000).is_some() {});
+    let child = role_cmd("grow:500:16:4000").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    bx.adopt(child.id()).expect("boxed");
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    let grew: u64 = said.lines().find(|l| l.starts_with("grew ")).unwrap_or_default().trim_start_matches("grew ").trim_end_matches(" MB").parse().expect(&said);
+    assert!((256..=512).contains(&grew), "grew {grew} MB under a total of 512: halfway warnings must hand it the rest, never more");
 }
 
 /// The same attack on Linux, through systemd (DESIGN.md section 3): a slice capped by MemoryMax holds every

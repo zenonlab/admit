@@ -98,11 +98,14 @@ fn hold(p: &Plan) -> ExitCode {
         if let Err(e) = bx.watch(s) {
             eprintln!("admit sentinel: cannot watch the shell's tree: {e}");
         }
+        // Now that the shell is known: a family reopened from an earlier run that holds it is uncapped at once.
+        let _ = bx.rebalance();
     }
-    let Some(root) = shell else {
+    let Some(mut root) = shell else {
         eprintln!("admit sentinel: no desktop shell in this session: nothing to box");
         return ExitCode::from(1);
     };
+    bx.set_door(&admit::door_jobs());
     eprintln!("admit sentinel: {} process(es) boxed", bx.adopt_tree(root, &keep));
     let born = std::sync::Arc::clone(&bx);
     std::thread::spawn(move || {
@@ -116,7 +119,15 @@ fn hold(p: &Plan) -> ExitCode {
     };
     loop {
         low.wait(u32::MAX);
+        // The desktop restarted (a new shell): watch it, never box it, it keeps the boxes' names from now on.
+        if let Some(s) = admit::shell_pid().filter(|s| *s != root) {
+            if bx.watch(s).is_ok() {
+                keep.push(s);
+                root = s;
+            }
+        }
         // A process born outside the shell's tree is boxed here at the latest (DESIGN.md section 9).
+        bx.set_door(&admit::door_jobs());
         bx.adopt_tree(root, &keep);
         relieve(p);
         replan(&bx);
@@ -133,6 +144,7 @@ fn hold(p: &Plan) -> ExitCode {
 fn replan(bx: &admit::AppsBox) {
     match decide() {
         Ok(p) => {
+            bx.set_door(&admit::door_jobs());
             if let Err(e) = bx.set_cap(p.apps_mb) {
                 eprintln!("admit sentinel: cap {}: {e}", p.apps_mb);
             }

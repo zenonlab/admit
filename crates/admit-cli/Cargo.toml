@@ -10,5 +10,10 @@ repository.workspace = true
 name = "admit"
 path = "src/main.rs"
 
+# The same sentinel, windowless on Windows (the logon task starts this one).
+[[bin]]
+name = "admit-sentinel"
+path = "src/sentinel_bin.rs"
+
 [dependencies]
 admit = { path = "../admit" }

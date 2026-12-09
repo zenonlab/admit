@@ -397,6 +397,12 @@ pub fn running() -> Vec<Running> {
         .collect()
 }
 
+/// The jobs the door already holds under their own kernel ceiling: (job name, promised MB). The sentinel never
+/// boxes them a second time and keeps their promise out of the applications' room (DESIGN.md section 3).
+pub fn door_jobs() -> Vec<(Option<String>, u64)> {
+    live_entries(&ledger_dir()).into_iter().map(|(_, _, e)| (e.key.clone(), e.max_mb.saturating_add(e.beside_mb))).collect()
+}
+
 /// Asks running jobs to give `need_mb` back for a job of rank `asker` (the sentinel under memory pressure,
 /// DESIGN.md section 5 step 3): only jobs that yield AND matter less, the least important first, then the one
 /// that loses the least (its age), the fewest that make room (`plan::unload_choice`). Returns how many were

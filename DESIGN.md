@@ -38,6 +38,25 @@ job started through admit, the system itself.
 | Pressure signal | `CreateMemoryResourceNotification` (kernel event) | PSI triggers (kernel event) | dispatch memory pressure source |
 | Guarantee | admit's boxes | admit's boxes + `systemd-oomd` | the system's own compressor and swap (declared) |
 
+Attacks measured on a real Windows desktop (2026-12-09), each one a test:
+- Only the shell's descendants: the terminal, the AI client and the browser were NOT descendants (started by a
+  system broker, or their parent had exited). Answer: every program of the user whose image is not in the OS's
+  own directory (asked of the OS) is boxed too, with what it started (`plan::boxed`).
+- One job for all: those programs were each already in a job of their own, and Windows (AssignProcessToJobObject)
+  only lets a process join a job that is empty or inside its own hierarchy: one job held 3 processes (68 MB) of
+  ~8 GB of applications. Answer: one box per family, nested in the program's own job, all sharing ONE total
+  (`plan::split_caps`). A fixed share per family failed normal programs with room left (34 families on one
+  desktop), so any one family may take all the free room; the kernel warns halfway and the room is split
+  again: a runaway halves the room at each warning and is stopped when none is left. A program in no job never
+  joins a box nested in a foreign job (it would die with that job). The door's own jobs are never boxed again
+  and their promise is kept out of the room.
+- The shell boxed: watching the shell makes the kernel report IT as a new process, and the desktop was boxed.
+  Answer: the shell and the sentinel are refused by `adopt`; a family already holding the shell is left
+  uncapped (a process never leaves a job).
+- Boxes lost at a restart: a kernel object's name dies with its last handle, never with its processes; a
+  restarted sentinel could not reopen its boxes, which lived on with stale caps. Answer: the shell keeps a copy
+  of each box's handle (the names live as long as the desktop).
+
 ## 4. The sentinel (the one exception to "no daemon")
 admit stays a library compiled into programs. A freeze cannot be prevented without someone holding the boxes,
 so ONE sentinel per machine:
@@ -126,6 +145,10 @@ and does not (stopped by the kernel after a grace) · Linux without systemd (cgr
 - macOS: the guarantee is the system's own (compressor + swap), admit only orders the jobs.
 - The first run of an unseen program has no curve: it starts at `learn-first-mb`.
 
+- Windows, several families: between a kernel warning and the re-split (the sentinel's thread wakes on the
+  port), two families growing at once can pass the total by what they grew in that time; a lost warning (the
+  port does not guarantee delivery) is caught by the low-memory event.
+
 ## 10. Built, and what is not yet
 Built and tested:
 - admission by addition, kernel ceiling per job, relay by rank and yield, wait on kernel events, WSL units counted
@@ -143,7 +166,10 @@ Built and tested:
   is not;
 - profile `small`: one heavy job at a time (`admit run` waits, the refusal names it).
 Tested on the real OS: the shell survives a full box (Windows); a capped slice holds its processes, a RAM file
-system and a fork bomb together (Linux, root CI job).
+system and a fork bomb together (Linux, root CI job). On a real 32 GB Windows desktop without a page file
+(2026-12-09): 62 processes in 34 families boxed, the shell outside; a never seen program asking 9000 MB in
+64 MB steps was stopped at ~3200 MB (the total's free room), the machine kept 10.9 GB free, the desktop
+responded throughout. Families, the shell never boxed, and boxes found again after a restart are tests.
 
 Decided for a Windows machine with a dynamic RAM disk and WSL (applying sections 3 and 6): the RAM disk is
 kept (its growth comes from builds, already counted by their `beside_mb`), WSL keeps its hypervisor cap and
