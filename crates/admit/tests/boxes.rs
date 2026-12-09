@@ -244,15 +244,15 @@ fn a_capped_slice_holds_its_processes_together_tmpfs_and_fork_bomb() {
     let _ = Command::new("systemctl").args(["stop", &slice]).status();
 }
 
-/// What the planner needs is readable on this OS (macOS: no box, said by `None`).
+/// What the planner needs is readable on this OS: the machine's memory on all three (macOS by sysctl, so a
+/// `small` profile applies there too); the system's part only where a box exists (macOS: none, said by `None`).
 #[test]
 fn the_machine_is_measured_not_described() {
-    let m = admit::machine_memory();
+    let (ram, _, left) = admit::machine_memory().expect("RAM readable");
+    assert!(ram > 0 && left <= ram, "{ram} {left}");
     if cfg!(target_os = "macos") {
-        assert!(m.is_none());
+        assert!(admit::system_now_mb().is_none(), "macOS has no box: no system part to plan around");
         return;
     }
-    let (ram, _, left) = m.expect("RAM readable");
-    assert!(ram > 0 && left <= ram, "{ram} {left}");
     assert!(admit::system_now_mb().is_some(), "the system's part");
 }
