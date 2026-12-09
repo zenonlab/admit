@@ -97,7 +97,7 @@ contract, every rule with the attack it survived):
 - `admit sentinel --plan` prints the decision and changes nothing. The planner (`admit_decide::plan`) also shares
   free memory by learned time-per-memory curves (`allocate`), picks who unloads (`unload_choice`), and reads
   profiles and policy keys (`profile`, `reserve-system`, `goal`, `priority`, `min-gain`, `lend`,
-  `unload-to-disk`, `aging`, `notify`, `user`, `cap`) from the machine file.
+  `unload-to-disk`, `aging`, `notify`, `user`, `cap`, `yield-grace`) from the machine file.
 - Service files: `service/admit-sentinel.service` (systemd), `service/admit-sentinel.xml` (Windows logon task,
   restarted on failure). macOS: no box exists for an ordinary app; its compressor and swap are the guarantee.
 

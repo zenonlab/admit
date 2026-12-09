@@ -122,6 +122,8 @@ The profile is detected (RAM, battery, server), then can be chosen.
 | `user <name> <weight> <min MB>` | one per user | `server` profile |
 | `notify` | `never`, `on-cut`, `always` | when the human is told |
 | `cap <kind> <MB>` | vm, ramdisk... | room that kind may still grow into, kept out of the applications box |
+| `yield-grace` | seconds | how long a job asked to yield has before the kernel stops it |
+| `reserve <process> <MB>` | one per process | a process outside admit counted at its cap |
 | `floor-mb`, `learn-first-mb` | MB | kept from today's file |
 
 Kinds are detected by the OS (foreground window, service, VM, a job started through admit), never by name.

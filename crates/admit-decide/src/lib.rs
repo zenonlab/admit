@@ -130,6 +130,10 @@ impl Default for Settings {
 /// Parses the machine file. Lines: `floor-mb <MB>` (once), `learn-first-mb <MB>` (once), `reserve <process name> <cap MB>` (any number),
 /// `#` comments, blank lines. An unknown key, a repeated `floor-mb` or a bad number is a named refusal,
 /// never a default (a typo would otherwise silently drop a reserve).
+/// The machine file's own keys; with `plan::POLICY_KEYS`, every key the file accepts. ⚠️ ONE list: the parser's
+/// refusal names them from here and `docs_tests` holds DESIGN.md and README.md to it.
+pub const MACHINE_KEYS: [&str; 3] = ["floor-mb", "learn-first-mb", "reserve"];
+
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     let mut floor_seen = false;
@@ -154,7 +158,7 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
             ["learn-first-mb", _] => return Err(format!("line {}: learn-first-mb given twice", i + 1)),
             ["reserve", name, v] => s.reserves.push(((*name).to_string(), num(v)?)),
             [k, ..] if plan::POLICY_KEYS.contains(k) => s.policy_lines.push((i + 1, w.iter().map(|x| (*x).to_string()).collect())),
-            _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: floor-mb, learn-first-mb, reserve, {})", i + 1, plan::POLICY_KEYS.join(", "))),
+            _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: {}, {})", i + 1, MACHINE_KEYS.join(", "), plan::POLICY_KEYS.join(", "))),
         }
     }
     s.policy(plan::Profile::Desktop)?;
@@ -592,6 +596,50 @@ mod tests {
         assert_eq!(parse_ledger_line("12 key"), None);
         assert_eq!(parse_ledger_name("1234-998877"), Some((1234, 998_877)));
         assert_eq!(parse_ledger_name("1234"), None);
+    }
+}
+
+#[cfg(test)]
+mod docs_tests {
+    //! ⚠️ DO NOT REMOVE: the published docs and the parser are two writings of ONE key list. A key added to the
+    //! parser and not to DESIGN.md's key table or README.md's list (or one left there after its removal) is red
+    //! here, never a silent drift (README missed `yield-grace` until this test, 2026-12-09).
+    use super::*;
+
+    fn design_keys() -> Vec<String> {
+        let design = include_str!("../../../DESIGN.md");
+        let table = design.split("| Key | Values | Role |").nth(1).expect("DESIGN.md has its key table");
+        table.lines().skip(2).take_while(|l| l.starts_with('|')).flat_map(|l| {
+            let cell = l.split('|').nth(1).unwrap_or("");
+            cell.split('`').skip(1).step_by(2).map(|k| k.split_whitespace().next().unwrap_or("").to_string()).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    #[test]
+    fn design_and_readme_name_every_key_and_no_other() {
+        let all: Vec<&str> = MACHINE_KEYS.iter().chain(plan::POLICY_KEYS.iter()).copied().collect();
+        let design = design_keys();
+        for k in &all {
+            assert!(design.iter().any(|d| d == k), "DESIGN.md's key table lacks `{k}`");
+        }
+        for d in &design {
+            assert!(all.contains(&d.as_str()), "DESIGN.md's key table names `{d}`, which the parser refuses");
+        }
+        let readme = include_str!("../../../README.md");
+        for k in plan::POLICY_KEYS {
+            assert!(readme.contains(&format!("`{k}`")), "README.md lacks policy key `{k}`");
+        }
+    }
+
+    /// ⚠️ FROZEN BYTES: the ledger and claim files are read by EVERY admit on the machine at once, older pinned
+    /// revisions included (forge pins one). Changing these bytes breaks them in silence: add a field the old
+    /// parser ignores (expand), never reshape one. Red here = the format moved.
+    #[test]
+    fn ledger_and_claim_bytes_are_frozen_for_older_readers() {
+        let rank = Rank { priority: 1, yields: true };
+        assert_eq!(ledger_line(2048, 300, r"Local\admit-7", rank, "forge coquille"), "2048+300 Local\\admit-7 ^1y forge coquille\n");
+        assert_eq!(ledger_line(5, 0, "", Rank::default(), "vm"), "5+0 - ^0n vm\n");
+        assert_eq!(claim_line(900, 2, "ai"), "900 ^2n ai\n");
     }
 }
 
