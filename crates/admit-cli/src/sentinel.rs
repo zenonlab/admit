@@ -49,14 +49,19 @@ pub fn describe(p: &Plan) -> String {
     ) + if p.raised { " · RAISED to what the session holds + the floor (the session is bigger than its share now)" } else { "" }
 }
 
+/// `Some(true)` = `--plan` (print, change nothing), `Some(false)` = hold the boxes, `None` = not understood.
+fn dry_run(args: &[String]) -> Option<bool> {
+    match args {
+        [] => Some(false),
+        [a] if a == "--plan" => Some(true),
+        _ => None,
+    }
+}
+
 pub fn main(args: &[String]) -> ExitCode {
-    let dry = match args {
-        [] => false,
-        [a] if a == "--plan" => true,
-        _ => {
-            eprintln!("usage: admit sentinel [--plan]");
-            return ExitCode::from(2);
-        }
+    let Some(dry) = dry_run(args) else {
+        eprintln!("usage: admit sentinel [--plan]");
+        return ExitCode::from(2);
     };
     let p = match decide() {
         Ok(p) => p,
@@ -190,4 +195,19 @@ fn hold(p: &Plan) -> ExitCode {
 #[cfg(target_os = "macos")]
 fn hold(_: &Plan) -> ExitCode {
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod sentinel_tests {
+    use super::dry_run;
+
+    /// `--plan` is the safe first thing to run on any machine: read as "hold" it would box the session for real.
+    #[test]
+    fn plan_only_prints_and_anything_else_is_refused() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(dry_run(&a(&[])), Some(false));
+        assert_eq!(dry_run(&a(&["--plan"])), Some(true));
+        assert_eq!(dry_run(&a(&["--plans"])), None);
+        assert_eq!(dry_run(&a(&["--plan", "x"])), None);
+    }
 }

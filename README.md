@@ -26,8 +26,11 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 | macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` + `EVFILT_VNODE` on the ledger |
 
 A waiting request wakes when a holder ends OR the ledger changes (a claim gone: the more important request started
-or gave up), watched from under the machine lock so no change is missed; never a timer. A claim alone, with no job
-running, is waited for, never refused at once.
+or gave up), watched from under the machine lock so no change is missed. A claim alone, with no job
+running, is waited for, never refused at once. Memory held OUTSIDE the door (programs that never asked it) is
+waited for too, re-read every `OUTSIDE_RECHECK` (2 s) besides those wake-ups: no OS signals an amount a running
+program gives back. A waiting request is refused only when waiting cannot help: the job plus the floor is bigger
+than RAM + swap, or the memory cannot be read (`admit_decide::next`).
 
 `beside_mb` is memory the job takes OUTSIDE its processes (files it writes to a RAM disk, whose driver holds
 that memory beyond the job's kernel ceiling): counted whole in the addition and the ledger while it runs.
@@ -64,7 +67,9 @@ admit jobs [--below P]
 ```
 
 `run` waits for room (unless `--no-wait`), runs the command under its ceiling and exits with its code; refused
-= exit 4, named on stderr; bad usage = 2. With `--yields`, a more important job's ask stops the command's
+= exit 4, named on stderr (every number of the addition, the door's biggest holders, and the three biggest
+programs outside the door, each name summed over its processes: Windows private commit, Linux resident memory,
+macOS none); bad usage = 2. With `--yields`, a more important job's ask stops the command's
 whole tree and admit starts it again once the door lets it back: the caller sees one run. `--no-window`
 (Windows) starts it without a console. `--wsl-unit <distro>/<unit>`: see `wsl_unit` above. `status` prints memory left, the floor and every holder. `jobs` prints
 one line per running job, `<pid> TAB <priority> TAB <yields y|n> TAB <age s|-> TAB <name>` (a stable form for tools: a

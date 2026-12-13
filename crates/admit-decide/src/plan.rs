@@ -629,6 +629,15 @@ mod plan_tests {
         Curve { points: p.to_vec() }
     }
 
+    /// machine.conf names kinds by word (`cap vm 4096`): a word read as another kind caps the wrong programs.
+    #[test]
+    fn every_kind_is_read_back_from_its_own_word_only() {
+        for k in KINDS {
+            assert_eq!(Kind::from_word(k.word()), Some(k), "{}", k.word());
+        }
+        assert_eq!(Kind::from_word("nothing"), None);
+    }
+
     #[test]
     fn the_sum_of_caps_never_passes_ram_minus_the_reserve() {
         assert_eq!(caps_fit(&[4000, 10240, 12288], 32768, 4096), Ok(()));

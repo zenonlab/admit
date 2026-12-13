@@ -242,9 +242,21 @@ pub fn processes_named(name: &str) -> Vec<Option<u64>> {
     out
 }
 
-/// `\Process(*)\Private Bytes` (English path, any Windows language) of every instance named `want` or
-/// `want#n` (the counter's own numbering of same-named processes); `None` = the counters cannot be read.
+/// `\Process(*)\Private Bytes` of every instance named `want` or `want#n` (the counter's own numbering of
+/// same-named processes); `None` = the counters cannot be read.
 fn pdh_private_mb(want: &str) -> Option<Vec<u64>> {
+    Some(pdh_every_private_mb()?.into_iter().filter(|(n, _)| n.to_ascii_lowercase() == want).map(|(_, mb)| mb).collect())
+}
+
+/// Private commit MB of every process of the machine, by program name, for a refusal to name who holds the
+/// memory outside the door. The counters, never a handle: the biggest pools run as SYSTEM (vmmemWSL, a RAM
+/// disk) and OpenProcess refuses them (measured 07/12/2026). Empty when the counters cannot be read.
+pub fn every_process_mb() -> Vec<(String, u64)> {
+    pdh_every_private_mb().unwrap_or_default().into_iter().filter(|(n, _)| !matches!(n.as_str(), "_Total" | "Idle")).collect()
+}
+
+/// `\Process(*)\Private Bytes` (English path, any Windows language): (program name without `#n`, MB) per instance.
+fn pdh_every_private_mb() -> Option<Vec<(String, u64)>> {
     let mut q: HANDLE = std::ptr::null_mut();
     // SAFETY: out-parameters are locals; the query is closed by the guard below.
     if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut q) } != 0 {
@@ -288,9 +300,9 @@ fn pdh_private_mb(want: &str) -> Option<Vec<u64>> {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(it.name, n))
         };
-        let base = name.split('#').next().unwrap_or("").to_ascii_lowercase();
-        if base == want && it.status <= 1 && it.value >= 0 {
-            out.push(it.value as u64 / MB);
+        let base = name.split('#').next().unwrap_or("");
+        if it.status <= 1 && it.value >= 0 {
+            out.push((base.to_string(), it.value as u64 / MB));
         }
     }
     Some(out)
@@ -556,18 +568,23 @@ impl Drop for LedgerWatch {
 /// end and by a claim that goes away (the more important request started or gave up), the kernel wakes us
 /// (WaitForMultipleObjects), never a timer. 08/12/2026: with only a claim in the way and no job to wait for, the
 /// request was REFUSED at once instead of waiting (relay test red on macOS). Nothing to wait for = Ok (re-decide).
-pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), String> {
+/// `recheck`: memory held OUTSIDE the door, also back after this long (`OUTSIDE_RECHECK`: why).
+pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>, recheck: Option<std::time::Duration>) -> Result<(), String> {
     let hs: Vec<Owned> = pids.iter().take(63).filter_map(|p| Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) })).collect();
     let mut raw: Vec<HANDLE> = hs.iter().map(|h| h.0).collect();
     if let Some(w) = watch {
         raw.push(w.0);
     }
+    let ms = recheck.map_or(INFINITE, |d| d.as_millis().min(u128::from(INFINITE - 1)) as u32);
     if raw.is_empty() {
+        if let Some(d) = recheck {
+            std::thread::sleep(d);
+        }
         return Ok(());
     }
     // SAFETY: live handles, count given.
-    let r = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, INFINITE) };
-    if r < raw.len() as u32 { Ok(()) } else { Err(io::Error::last_os_error().to_string()) }
+    let r = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, ms) };
+    if r < raw.len() as u32 || r == WAIT_TIMEOUT { Ok(()) } else { Err(io::Error::last_os_error().to_string()) }
 }
 
 #[cfg(test)]

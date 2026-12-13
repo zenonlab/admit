@@ -1,3 +1,4 @@
 # Backlog
 
 One line per open item: `- [ ] <binary sentence>`; a closed item becomes `- [x]`.
+- [x] A `wait: true` request refused by memory held OUTSIDE the door (no ledger job to wait for) waits for memory to come back and starts when it fits, instead of refusing at once (2026-12-13: a 1-job build refused with 4343 MB left for 1904 + 3072 floor; 30 min later 11 GB were free). Only a request that can NEVER fit (job + floor above RAM + swap) or an unreadable machine is refused (`admit_decide::next`). Done with a DECLARED re-reading every `OUTSIDE_RECHECK` beside the kernel wake-ups: the memory events first written here (Windows memory resource notification, Linux PSI, macOS pressure source) fire on fixed levels or rising pressure, none on an amount a running program gave back. Its waiting claim is seen in `admit jobs`/the ledger; the library prints nothing (the caller says it, e.g. the bench VM).

@@ -39,6 +39,26 @@ pub struct Refusal {
     pub floor_mb: u64,
     /// The three biggest holders, biggest first: who to close to make room.
     pub biggest: Vec<(String, u64)>,
+    /// The three biggest programs OUTSIDE the door (every process of the machine, summed by name), biggest first,
+    /// read only when refusing. ⚠️ NEVER dropped from the line: 2026-12-13, a build refused with « 0 MB others
+    /// may still take » named no one, and the 7 GB that were missing could no longer be measured afterwards.
+    pub outside: Vec<(String, u64)>,
+}
+
+/// The `n` biggest programs, each name summed over its processes (11 browser processes are one program),
+/// biggest first, ties by name; zero-sized ones never named.
+pub fn biggest_by_name(processes: Vec<(String, u64)>, n: usize) -> Vec<(String, u64)> {
+    let mut sum: Vec<(String, u64)> = Vec::new();
+    for (name, mb) in processes {
+        match sum.iter_mut().find(|(s, _)| *s == name) {
+            Some(e) => e.1 = e.1.saturating_add(mb),
+            None => sum.push((name, mb)),
+        }
+    }
+    sum.retain(|(_, mb)| *mb > 0);
+    sum.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+    sum.truncate(n);
+    sum
 }
 
 impl fmt::Display for Refusal {
@@ -55,6 +75,10 @@ impl fmt::Display for Refusal {
             let b: Vec<String> = self.biggest.iter().map(|(n, m)| format!("{n} {m} MB")).collect();
             write!(f, " (may still take: {})", b.join(", "))?;
         }
+        if !self.outside.is_empty() {
+            let b: Vec<String> = self.outside.iter().map(|(n, m)| format!("{n} {m} MB")).collect();
+            write!(f, " (biggest outside the door: {})", b.join(", "))?;
+        }
         Ok(())
     }
 }
@@ -69,8 +93,36 @@ pub fn admit(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64) -
             let mut b: Vec<(String, u64)> = held.iter().map(|h| (h.name.clone(), h.may_grow_mb())).filter(|(_, m)| *m > 0).collect();
             b.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
             b.truncate(3);
-            Err(Refusal { left_mb, held_mb, want_mb, floor_mb, biggest: b })
+            Err(Refusal { left_mb, held_mb, want_mb, floor_mb, biggest: b, outside: Vec::new() })
         }
+    }
+}
+
+/// What a refused request does next (2026-12-13, operator: « few memory or a lot, it works the same; only an
+/// irreducible minimum »). 🛑 A `wait: true` request is refused ONLY when waiting cannot help: the memory is
+/// unreadable, or the job plus the floor is bigger than the whole machine (RAM + swap). Everything else waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Refused now, named (`--no-wait`, memory unreadable, or the job can never fit this machine).
+    Refuse,
+    /// A job of the door or a more important claim holds the room: the kernel says when it ends.
+    WaitForHolders,
+    /// Only programs OUTSIDE the door hold the room (a browser, a game, an AI started by hand). ⚠️ Before
+    /// 2026-12-13 this was a refusal: the bench VM was refused while the memory came back seconds later.
+    WaitForMemory,
+}
+
+/// `machine_mb` = RAM + swap (None: unknown, then never "too big", the reading at the door still decides).
+pub fn next(wait: bool, holders: usize, claimed: bool, left_mb: Option<u64>, machine_mb: Option<u64>, floor_mb: u64, want_mb: u64) -> Next {
+    if !wait || left_mb.is_none() {
+        return Next::Refuse;
+    }
+    if holders > 0 || claimed {
+        return Next::WaitForHolders;
+    }
+    match machine_mb {
+        Some(m) if want_mb.saturating_add(floor_mb) > m => Next::Refuse,
+        _ => Next::WaitForMemory,
     }
 }
 
@@ -393,6 +445,42 @@ pub fn parse_head_blocks(text: &str) -> Vec<(String, u64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::*;
+
+    /// 2026-12-13: the bench VM was refused because a browser held the room for a few seconds. Waiting is the
+    /// answer whenever waiting can help; refused only for `--no-wait`, an unreadable machine, or a job bigger
+    /// than the machine itself (the irreducible minimum).
+    #[test]
+    fn a_waiting_request_is_refused_only_when_waiting_cannot_help() {
+        let n = |wait, holders, claimed, left, machine, want| next(wait, holders, claimed, left, machine, 3072, want);
+        assert_eq!(n(false, 1, true, Some(1), Some(32768), 2600), Next::Refuse, "--no-wait never waits");
+        assert_eq!(n(true, 0, false, None, Some(32768), 2600), Next::Refuse, "memory unreadable: refused, never a blind wait");
+        assert_eq!(n(true, 1, false, Some(1), Some(32768), 2600), Next::WaitForHolders);
+        assert_eq!(n(true, 0, true, Some(1), Some(32768), 2600), Next::WaitForHolders, "a claim is waited for like a job");
+        assert_eq!(n(true, 0, false, Some(1), Some(32768), 2600), Next::WaitForMemory, "held outside the door: waited for");
+        assert_eq!(n(true, 0, false, Some(1), None, 2600), Next::WaitForMemory, "machine size unknown: never called too big");
+        assert_eq!(n(true, 0, false, Some(1), Some(5672), 2600), Next::WaitForMemory, "exactly the machine: still fits");
+        assert_eq!(n(true, 0, false, Some(1), Some(5671), 2600), Next::Refuse, "bigger than the machine: never fits");
+        assert_eq!(n(true, 0, false, Some(1), Some(1), u64::MAX), Next::Refuse, "never wraps");
+    }
+
+    #[test]
+    fn a_refusal_names_the_biggest_programs_outside_the_door() {
+        let p = |n: &str, m: u64| (n.to_string(), m);
+        let seen = vec![p("firefox", 300), p("vmmemWSL", 1052), p("firefox", 2006), p("RamDyn", 4277), p("idle", 0), p("claude", 710), p("dwm", 197)];
+        let top = biggest_by_name(seen, 3);
+        assert_eq!(top, vec![p("RamDyn", 4277), p("firefox", 2306), p("vmmemWSL", 1052)]);
+        assert_eq!(biggest_by_name(vec![p("b", 5), p("a", 5), p("z", 0)], 3), vec![p("a", 5), p("b", 5)]);
+        let mut r = admit(Some(4343), &[], 3072, 1904).unwrap_err();
+        assert!(!r.to_string().contains("outside"), "{r}");
+        r.outside = top;
+        let l = r.to_string();
+        assert!(l.ends_with(" (biggest outside the door: RamDyn 4277 MB, firefox 2306 MB, vmmemWSL 1052 MB)"), "{l}");
+    }
 }
 
 #[cfg(test)]

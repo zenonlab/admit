@@ -119,6 +119,40 @@ fn a_small_machine_runs_one_heavy_job_at_a_time() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// 2026-12-13: memory held OUTSIDE the door (nothing of the door's own to wait for) refused a waiting request at
+/// once: the bench VM lost its turn while the memory came back seconds later. Now it waits (its claim is in the
+/// ledger, still there after a re-decision), and only a job bigger than the whole machine is refused at once.
+#[test]
+fn memory_held_outside_the_door_is_waited_for_and_only_the_impossible_refused() {
+    let Some((ram, swap, _)) = admit::machine_memory() else { return };
+    let total = ram + swap;
+    let base = std::env::temp_dir().join(format!("admit-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let me = me();
+    // Bigger than the machine: refused at once, named.
+    std::fs::write(base.join("machine.conf"), format!("floor-mb {total}\n")).unwrap();
+    let o = admit(&base).args(["run", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").output().unwrap();
+    assert_eq!(o.status.code(), Some(4), "{}", String::from_utf8_lossy(&o.stderr));
+    // Exactly the machine (the floor takes what is in use now): waited for, never refused.
+    std::fs::write(base.join("machine.conf"), format!("floor-mb {}\n", total - 64)).unwrap();
+    let mut w = admit(&base).args(["run", "--name", "waits", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").stderr(Stdio::piped()).spawn().unwrap();
+    let claimed = || std::fs::read_dir(base.join("ledger")).map_or(false, |d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".want")));
+    for _ in 0..250 {
+        if claimed() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(claimed(), "the waiting request left no claim");
+    std::thread::sleep(admit::OUTSIDE_RECHECK + std::time::Duration::from_millis(500));
+    let gone = w.try_wait().unwrap();
+    let _ = w.kill();
+    let o = w.wait_with_output().unwrap();
+    assert_eq!(gone, None, "refused instead of waiting: {}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn me() -> PathBuf {
     std::env::current_exe().unwrap()
 }

@@ -129,6 +129,25 @@ pub fn processes_named(name: &str) -> Vec<Option<u64>> {
     out
 }
 
+/// Resident MB of every process of the machine (Linux `/proc/<pid>/comm` + `VmRSS`), for a refusal to name who
+/// holds the memory outside the door. macOS: empty (no process list without private interfaces), so a refusal
+/// there names only the door's own holders.
+pub fn every_process_mb() -> Vec<(String, u64)> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir("/proc") else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let f = e.file_name();
+        let Some(pid) = f.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if let (Ok(c), Some(kb)) = (fs::read_to_string(format!("/proc/{pid}/comm")), status_kb(pid, "VmRSS:")) {
+            out.push((c.trim().to_string(), kb / MB_KB));
+        }
+    }
+    out
+}
+
 fn status_kb(pid: u32, key: &str) -> Option<u64> {
     let t = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     t.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse().ok()
@@ -347,8 +366,15 @@ impl Drop for LedgerWatch {
 /// Blocks until one of `pids` exits OR the ledger changes (`watch`): Linux pidfd_open + inotify in one poll,
 /// macOS kqueue NOTE_EXIT + EVFILT_VNODE; the kernel wakes us, never a timer. 08/12/2026: with only a claim in
 /// the way and no job to wait for, the request was REFUSED at once instead of waiting (relay test red on macOS).
-/// Nothing to wait for = Ok (the caller re-decides).
-pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), String> {
+/// Nothing to wait for = Ok (the caller re-decides). `recheck`: memory held OUTSIDE the door, also back after
+/// this long (`OUTSIDE_RECHECK`: why).
+pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>, recheck: Option<std::time::Duration>) -> Result<(), String> {
+    if pids.is_empty() && watch.is_none() {
+        if let Some(d) = recheck {
+            std::thread::sleep(d);
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         #[repr(C)]
@@ -375,7 +401,8 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), St
             return Ok(());
         }
         // SAFETY: a local array of `len` entries.
-        let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, -1) };
+        let ms = recheck.map_or(-1, |d| d.as_millis().min(c_int::MAX as u128) as c_int);
+        let r = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, ms) };
         let err = io::Error::last_os_error();
         for f in &fds[..owned] {
             unsafe { close(f.fd) };
@@ -402,7 +429,15 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), St
         }
         let ch: Vec<KEvent> = pids.iter().map(|p| KEvent { ident: *p as usize, filter: EVFILT_PROC, flags: EV_ADD | 0x10, fflags: NOTE_EXIT, data: 0, udata: std::ptr::null_mut() }).collect();
         let mut out = KEvent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() };
-        let r = unsafe { kevent(kq, ch.as_ptr(), ch.len() as c_int, &mut out, 1, std::ptr::null()) };
+        // struct timespec of macOS (time_t and long: 64 bits on every macOS Rust targets).
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        let ts = recheck.map(|d| Timespec { sec: d.as_secs() as i64, nsec: i64::from(d.subsec_nanos()) });
+        let tp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const Timespec as *const c_void);
+        let r = unsafe { kevent(kq, ch.as_ptr(), ch.len() as c_int, &mut out, 1, tp) };
         let err = io::Error::last_os_error();
         if own {
             unsafe { close(kq) };
@@ -411,7 +446,7 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>) -> Result<(), St
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (pids, watch);
+        let _ = (pids, watch, recheck);
         Err("waiting for room is not supported on this OS".into())
     }
 }

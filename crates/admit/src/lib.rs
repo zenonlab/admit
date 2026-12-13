@@ -476,8 +476,25 @@ fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Setting
 /// Would a job of `max_mb` start now? (No lock taken: an answer for a human, never a promise.)
 pub fn check(max_mb: u64) -> Result<(), Error> {
     let s = settings()?;
-    admit_decide::admit(memory_left_mb(), &holders(&s), s.floor_mb, max_mb).map_err(Error::Refused)
+    admit_decide::admit(memory_left_mb(), &holders(&s), s.floor_mb, max_mb).map_err(refused)
 }
+
+/// THE way a refusal leaves the door: it names the biggest programs outside it, read now (only when refusing:
+/// the path that starts a job never pays for the process list). ⚠️ NEVER `Error::Refused(r)` bare (test
+/// `every_refusal_names_who_holds_the_memory_outside`): 2026-12-13, a refusal with nothing of the door's own held
+/// named no one, and what held 7 GB was gone before anyone could look.
+fn refused(mut r: admit_decide::Refusal) -> Error {
+    r.outside = admit_decide::biggest_by_name(os::every_process_mb(), 3);
+    Error::Refused(r)
+}
+
+/// How often a request waiting for memory held OUTSIDE the door reads the machine again.
+/// DECLARED time (indecidable, never a guess): no OS tells "N MB came back". Windows' memory resource
+/// notifications fire at the system's own fixed thresholds, Linux PSI triggers on pressure RISING, macOS'
+/// memory pressure source on levels: none on an amount freed by a program that keeps running (a browser closing
+/// tabs). A door job's end and a ledger change still wake the request at once, from the kernel.
+/// One reading costs one counter read (no process list: that is read only when refusing).
+pub const OUTSIDE_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Starts `program` (configured by `configure`: arguments, environment, folder, stdio) only if the addition
 /// holds, under a kernel hard limit of `req.max_mb`.
@@ -560,8 +577,10 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
             }
             Err(refusal) => {
                 let waitable: Vec<u32> = entries.iter().map(|(_, pid, _)| *pid).collect();
-                if !req.wait || (waitable.is_empty() && !claimed) {
-                    return Err(Error::Refused(refusal));
+                let machine = os::machine_memory().map(|(ram, swap, _)| ram.saturating_add(swap));
+                let next = admit_decide::next(req.wait, waitable.len(), claimed, left, machine, settings.floor_mb, req.max_mb.saturating_add(req.beside_mb));
+                if next == admit_decide::Next::Refuse {
+                    return Err(refused(refusal));
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
                 // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
@@ -591,13 +610,16 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
                 // 🛑 Watched BEFORE the lock is dropped: a claim removed in between is still seen, never missed.
                 let watch = os::LedgerWatch::new(&dir);
-                if watch.is_none() && waitable.is_empty() {
-                    return Err(Error::Refused(refusal));
+                let outside = next == admit_decide::Next::WaitForMemory;
+                if watch.is_none() && waitable.is_empty() && !outside {
+                    return Err(refused(refusal));
                 }
                 drop(lock);
                 // Any end re-decides (the kernel wakes us): an asked job, any other that freed room, or a ledger
-                // change (a claim gone: the more important request started or gave up).
-                os::wait_any_exit(&waitable, watch.as_ref()).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
+                // change (a claim gone: the more important request started or gave up). Held OUTSIDE the door:
+                // also re-decided every OUTSIDE_RECHECK (see there: no kernel says "N MB came back").
+                let recheck = outside.then_some(OUTSIDE_RECHECK);
+                os::wait_any_exit(&waitable, watch.as_ref(), recheck).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
             }
         }
     }
@@ -652,4 +674,32 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
     }
     out.sort_by_key(|(_, pid, _)| *pid);
     out
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    /// Every refusal of this crate leaves through `refused`, which names who holds the memory outside the door.
+    #[test]
+    fn every_refusal_names_who_holds_the_memory_outside() {
+        let src = include_str!("lib.rs");
+        let body = src.split("#[cfg(test)]\nmod refusal_tests").next().unwrap_or(src);
+        let bare: Vec<&str> = body
+            .lines()
+            .filter(|l| l.contains("Error::Refused(") && !l.trim_start().starts_with("//"))
+            .filter(|l| !l.contains("Error::Refused(r) => write!") && l.trim() != "Error::Refused(r)")
+            .collect();
+        assert!(bare.is_empty(), "a refusal leaves without naming the memory outside the door: {bare:?}");
+        assert!(body.contains("r.outside = admit_decide::biggest_by_name(os::every_process_mb(), 3);"));
+    }
+
+    /// The machine's process list is readable here: a refusal can name someone.
+    #[test]
+    fn the_process_list_names_this_test() {
+        let all = super::os::every_process_mb();
+        if cfg!(target_os = "macos") {
+            assert!(all.is_empty());
+        } else {
+            assert!(all.len() > 1 && all.iter().any(|(_, mb)| *mb > 0), "{all:?}");
+        }
+    }
 }
