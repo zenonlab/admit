@@ -153,6 +153,38 @@ fn memory_held_outside_the_door_is_waited_for_and_only_the_impossible_refused() 
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// 2026-12-13: a bench step was cut at its limit while its build only waited at the door. The waiting request
+/// writes `wait <id> <ms>` to the report its caller named; refused at once, it writes nothing.
+#[test]
+fn a_request_that_waits_says_so_in_the_report_its_caller_named() {
+    let Some((ram, swap, _)) = admit::machine_memory() else { return };
+    let total = ram + swap;
+    let base = std::env::temp_dir().join(format!("admit-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let report = base.join("waits");
+    let me = me();
+    std::fs::write(base.join("machine.conf"), format!("floor-mb {total}\n")).unwrap();
+    let o = admit(&base).args(["run", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").env(admit::WAIT_REPORT_VAR, &report).output().unwrap();
+    assert_eq!(o.status.code(), Some(4));
+    assert!(!report.exists(), "refused at once: no wait to report");
+    std::fs::write(base.join("machine.conf"), format!("floor-mb {}\n", total - 64)).unwrap();
+    let mut w = admit(&base).args(["run", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").env(admit::WAIT_REPORT_VAR, &report).stderr(Stdio::piped()).spawn().unwrap();
+    let said = || std::fs::read_to_string(&report).unwrap_or_default();
+    for _ in 0..250 {
+        if !said().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = w.kill();
+    let _ = w.wait();
+    let l = said();
+    assert!(l.starts_with("wait ") && l.ends_with('\n') && l.lines().count() == 1, "{l:?}");
+    assert!(admit::decide::waited_ms(&l, u64::MAX / 2) > 0, "{l:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn me() -> PathBuf {
     std::env::current_exe().unwrap()
 }

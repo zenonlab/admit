@@ -166,6 +166,44 @@ fn yield_mark(entry: &Path) -> PathBuf {
 /// A waiting request's claim (`<pid>-<start>.<n>.want`): removed when the request starts or gives up.
 struct Claim(Option<PathBuf>);
 
+/// The file a caller names (`ADMIT_WAIT_REPORT`) to learn how long its jobs waited at the door: a bench takes that
+/// time off its limit (a Linux caller under WSL adds it to WSLENV with `/p` for a Windows admit). Format: `admit_decide::wait_line`.
+pub const WAIT_REPORT_VAR: &str = "ADMIT_WAIT_REPORT";
+
+/// This request's two lines of the wait report: `wait` when it first waits, `done` when `run` returns (dropped).
+/// No report named, or unwritable: nothing, the door's decision never depends on it.
+struct WaitReport(Option<(PathBuf, String)>);
+
+impl WaitReport {
+    fn waiting(&mut self) {
+        if self.0.is_some() {
+            return;
+        }
+        let Some(p) = std::env::var_os(WAIT_REPORT_VAR).filter(|v| !v.is_empty()).map(PathBuf::from) else { return };
+        let id = me();
+        if append(&p, &admit_decide::wait_line(false, &id, unix_ms())).is_ok() {
+            self.0 = Some((p, id));
+        }
+    }
+}
+
+impl Drop for WaitReport {
+    fn drop(&mut self) {
+        if let Some((p, id)) = self.0.take() {
+            let _ = append(&p, &admit_decide::wait_line(true, &id, unix_ms()));
+        }
+    }
+}
+
+fn append(p: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::OpenOptions::new().create(true).append(true).open(p)?.write_all(line.as_bytes())
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 impl Drop for Claim {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
@@ -520,6 +558,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
     let mut configure = Some(configure);
     let mut claim = Claim(None);
+    let mut report = WaitReport(None);
     // The machine unread: a profile written in machine.conf still applies (`Settings::policy_for`).
     let one_at_a_time = settings.policy_for(machine_memory().map(|m| m.0), has_battery(), has_desktop()).is_some_and(|p| p.one_heavy_at_a_time);
     // Running jobs this request asked to give way (their marks are withdrawn if it starts without them).
@@ -615,6 +654,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     return Err(refused(refusal));
                 }
                 drop(lock);
+                report.waiting();
                 // Any end re-decides (the kernel wakes us): an asked job, any other that freed room, or a ledger
                 // change (a claim gone: the more important request started or gave up). Held OUTSIDE the door:
                 // also re-decided every OUTSIDE_RECHECK (see there: no kernel says "N MB came back").

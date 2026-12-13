@@ -447,6 +447,57 @@ pub fn parse_head_blocks(text: &str) -> Vec<(String, u64)> {
     out
 }
 
+/// A line of the WAIT REPORT (`ADMIT_WAIT_REPORT`): `wait <id> <unix ms>` when a request starts waiting for room,
+/// `done <id> <unix ms>` when it stops (admitted or refused). Append-only, two lines per waiting request. A caller
+/// that times its child (a bench step) takes these waits off its time limit: waiting for room is not the work.
+/// ⚠️ FROZEN format: other tools read it (assay), never reformed.
+pub fn wait_line(done: bool, id: &str, unix_ms: u64) -> String {
+    format!("{} {id} {unix_ms}\n", if done { "done" } else { "wait" })
+}
+
+/// Milliseconds the requests of a wait report waited, as of `now_ms`: closed waits whole, open ones up to now.
+/// A malformed line is ignored (a torn append is the last line, a wait then counts from its start or not at all).
+pub fn waited_ms(report: &str, now_ms: u64) -> u64 {
+    let mut open: Vec<(&str, u64)> = Vec::new();
+    let mut total = 0u64;
+    for l in report.lines() {
+        let mut w = l.split(' ');
+        let (Some(kind), Some(id), Some(ms), None) = (w.next(), w.next(), w.next().and_then(|m| m.parse::<u64>().ok()), w.next()) else { continue };
+        match kind {
+            "wait" => open.push((id, ms)),
+            "done" => {
+                if let Some(i) = open.iter().position(|(o, _)| *o == id) {
+                    total = total.saturating_add(ms.saturating_sub(open.swap_remove(i).1));
+                }
+            }
+            _ => {}
+        }
+    }
+    open.iter().fold(total, |t, (_, s)| t.saturating_add(now_ms.saturating_sub(*s)))
+}
+
+#[cfg(test)]
+mod wait_report_tests {
+    use super::*;
+
+    /// 2026-12-13: a bench step was cut at its 60 s limit while its build only waited at the door.
+    #[test]
+    fn a_wait_report_counts_closed_and_open_waits_only() {
+        let r = [wait_line(false, "7-1", 1000), wait_line(false, "8-2", 1500), wait_line(true, "7-1", 4000)].concat();
+        assert_eq!(r, "wait 7-1 1000\nwait 8-2 1500\ndone 7-1 4000\n");
+        assert_eq!(waited_ms(&r, 5000), 3000 + 3500, "one closed, one open up to now");
+        assert_eq!(waited_ms(&format!("{r}done 8-2 2500\n"), 9000), 3000 + 1000, "both closed: now no longer counts");
+        assert_eq!(waited_ms("done 9-9 100\nwait x\nnoise 1 2\nwait 1-1 10 extra\n", 50), 0, "unmatched and malformed lines count nothing");
+        assert_eq!(waited_ms("wait 1-1 100\n", 50), 0, "a clock that went back never underflows");
+    }
+
+    /// A `done` closes ITS wait only: another request's end leaves an open wait counting up to now.
+    #[test]
+    fn a_done_line_closes_only_the_wait_of_its_own_request() {
+        assert_eq!(waited_ms("wait a 1000\ndone b 5000\n", 6000), 5000);
+    }
+}
+
 #[cfg(test)]
 mod outside_tests {
     use super::*;
