@@ -9,6 +9,7 @@
 //! second) and NEVER by a measured average (a peak is what freezes a machine with no page file).
 #![forbid(unsafe_code)]
 
+pub mod cores;
 pub mod plan;
 
 use std::fmt;
@@ -149,6 +150,8 @@ pub struct Settings {
     /// The planner's lines (`plan::POLICY_KEYS`), checked here, applied by `Settings::policy` once the
     /// machine's profile is detected.
     pub policy_lines: Vec<(usize, Vec<String>)>,
+    /// Cores kept for the human, never given to a job (`reserve-cores <n>`, default 0, DESIGN.md section 10).
+    pub reserve_cores: u32,
 }
 
 impl Settings {
@@ -175,21 +178,29 @@ pub const DEFAULT_LEARN_FIRST_MB: u64 = 2048;
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { floor_mb: DEFAULT_FLOOR_MB, reserves: Vec::new(), learn_first_mb: DEFAULT_LEARN_FIRST_MB, policy_lines: Vec::new() }
+        Settings {
+            floor_mb: DEFAULT_FLOOR_MB,
+            reserves: Vec::new(),
+            learn_first_mb: DEFAULT_LEARN_FIRST_MB,
+            policy_lines: Vec::new(),
+            reserve_cores: 0,
+        }
     }
 }
 
-/// Parses the machine file. Lines: `floor-mb <MB>` (once), `learn-first-mb <MB>` (once), `reserve <process name> <cap MB>` (any number),
+/// Parses the machine file. Lines: `floor-mb <MB>` (once), `learn-first-mb <MB>` (once), `reserve-cores <n>` (once),
+/// `reserve <process name> <cap MB>` (any number),
 /// `#` comments, blank lines. An unknown key, a repeated `floor-mb` or a bad number is a named refusal,
 /// never a default (a typo would otherwise silently drop a reserve).
 /// The machine file's own keys; with `plan::POLICY_KEYS`, every key the file accepts. ⚠️ ONE list: the parser's
 /// refusal names them from here and `docs_tests` holds DESIGN.md and README.md to it.
-pub const MACHINE_KEYS: [&str; 3] = ["floor-mb", "learn-first-mb", "reserve"];
+pub const MACHINE_KEYS: [&str; 4] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores"];
 
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     let mut floor_seen = false;
     let mut learn_seen = false;
+    let mut cores_seen = false;
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -208,6 +219,11 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 learn_seen = true;
             }
             ["learn-first-mb", _] => return Err(format!("line {}: learn-first-mb given twice", i + 1)),
+            ["reserve-cores", _] if cores_seen => return Err(format!("line {}: reserve-cores given twice", i + 1)),
+            ["reserve-cores", v] => {
+                s.reserve_cores = v.parse::<u32>().map_err(|_| format!("line {}: « {v} » is not a number of cores", i + 1))?;
+                cores_seen = true;
+            }
             ["reserve", name, v] => s.reserves.push(((*name).to_string(), num(v)?)),
             [k, ..] if plan::POLICY_KEYS.contains(k) => s.policy_lines.push((i + 1, w.iter().map(|x| (*x).to_string()).collect())),
             _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: {}, {})", i + 1, MACHINE_KEYS.join(", "), plan::POLICY_KEYS.join(", "))),
@@ -237,9 +253,24 @@ fn clean_name(name: &str) -> String {
 /// alone is reused).
 /// ⚠️ The rank is a token AFTER the key (`^<priority><y|n>`): a reader that predates ranks reads it as the
 /// start of the name, so it still counts the job whole. NEVER put it before the key.
-pub fn ledger_line(max_mb: u64, beside_mb: u64, key: &str, rank: Rank, name: &str) -> String {
+/// ⚠️ The cores (`~<n>`, DESIGN.md section 10) come AFTER the rank for the same reason: a reader that predates
+/// them reads `~4 forge x` as the name; memory, key and rank are read exactly as before. `None` writes nothing
+/// (the bytes of a line without cores never changed).
+pub fn ledger_line(max_mb: u64, beside_mb: u64, key: &str, rank: Rank, cores: Option<u32>, name: &str) -> String {
     let key = if key.is_empty() { "-".to_string() } else { key.replace(char::is_whitespace, "_") };
-    format!("{max_mb}+{beside_mb} {key} ^{}{} {}\n", rank.priority, if rank.yields { 'y' } else { 'n' }, clean_name(name))
+    let cores = cores.map(|c| format!("~{c} ")).unwrap_or_default();
+    format!("{max_mb}+{beside_mb} {key} ^{}{} {cores}{}\n", rank.priority, if rank.yields { 'y' } else { 'n' }, clean_name(name))
+}
+
+/// Splits an optional `~<cores> ` off the front of a name (a ledger line's tail after its rank).
+fn cores_and_name(rest: String) -> (Option<u32>, String) {
+    if let Some(t) = rest.strip_prefix('~')
+        && let Some((c, name)) = t.split_once(' ')
+        && let Ok(c) = c.parse::<u32>()
+    {
+        return (Some(c), name.to_string());
+    }
+    (None, rest)
 }
 
 fn parse_rank(token: &str) -> Option<Rank> {
@@ -271,6 +302,8 @@ pub struct Entry {
     /// `None` when the job has no kernel object (no hard ceiling on this OS).
     pub key: Option<String>,
     pub rank: Rank,
+    /// Cores the job keeps busy; `None` = undeclared (counted as every usable core, `cores::cores_fit`).
+    pub cores: Option<u32>,
     pub name: String,
 }
 
@@ -280,8 +313,9 @@ pub fn parse_ledger_line(text: &str) -> Option<Entry> {
     let (max, beside) = w.next()?.split_once('+')?;
     let (max_mb, beside_mb) = (max.parse().ok()?, beside.parse().ok()?);
     let key = w.next()?;
-    let (rank, name) = rank_and_name(w.next()?);
-    Some(Entry { max_mb, beside_mb, key: (key != "-").then(|| key.to_string()), rank, name })
+    let (rank, rest) = rank_and_name(w.next()?);
+    let (cores, name) = cores_and_name(rest);
+    Some(Entry { max_mb, beside_mb, key: (key != "-").then(|| key.to_string()), rank, cores, name })
 }
 
 /// `<pid>-<start>` of a ledger file name.
@@ -579,6 +613,11 @@ mod wsl_unit_tests {
         assert_eq!((s.learn_first_mb, s.floor_mb), (512, DEFAULT_FLOOR_MB));
         assert_eq!(parse_settings("").unwrap().learn_first_mb, DEFAULT_LEARN_FIRST_MB);
         assert!(parse_settings("learn-first-mb 1\nlearn-first-mb 2").unwrap_err().contains("twice"));
+        // reserve-cores: read once, a number of cores, default 0.
+        assert_eq!(parse_settings("reserve-cores 2\nfloor-mb 10\n").unwrap().reserve_cores, 2);
+        assert_eq!(parse_settings("").unwrap().reserve_cores, 0);
+        assert!(parse_settings("reserve-cores 1\nreserve-cores 2").unwrap_err().contains("twice"));
+        assert!(parse_settings("reserve-cores two").unwrap_err().contains("number of cores"));
     }
 
     #[test]
@@ -722,10 +761,11 @@ mod tests {
     #[test]
     fn ledger_round_trip() {
         let rank = Rank { priority: 2, yields: true };
-        let e = parse_ledger_line(&ledger_line(2048, 300, "Global\\admit job", rank, "^coquille\nbuild")).unwrap();
-        assert_eq!(e, Entry { max_mb: 2048, beside_mb: 300, key: Some("Global\\admit_job".into()), rank, name: "coquille build".into() });
-        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", Rank::default(), "x")).unwrap().key, None);
-        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", rank, "")).unwrap().name, "");
+        let e = parse_ledger_line(&ledger_line(2048, 300, "Global\\admit job", rank, Some(6), "^coquille\nbuild")).unwrap();
+        assert_eq!(e, Entry { max_mb: 2048, beside_mb: 300, key: Some("Global\\admit_job".into()), rank, cores: Some(6), name: "coquille build".into() });
+        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", Rank::default(), None, "x")).unwrap().key, None);
+        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", rank, None, "")).unwrap().name, "");
+        assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", rank, None, "x")).unwrap().cores, None, "undeclared stays undeclared");
         // A line from before ranks: counted whole, rank 0, never asked to yield.
         let old = parse_ledger_line("12+0 - forge coquille").unwrap();
         assert_eq!((old.max_mb, old.rank, old.name.as_str()), (12, Rank::default(), "forge coquille"));
@@ -776,8 +816,21 @@ mod docs_tests {
     #[test]
     fn ledger_and_claim_bytes_are_frozen_for_older_readers() {
         let rank = Rank { priority: 1, yields: true };
-        assert_eq!(ledger_line(2048, 300, r"Local\admit-7", rank, "forge coquille"), "2048+300 Local\\admit-7 ^1y forge coquille\n");
-        assert_eq!(ledger_line(5, 0, "", Rank::default(), "vm"), "5+0 - ^0n vm\n");
+        assert_eq!(ledger_line(2048, 300, r"Local\admit-7", rank, None, "forge coquille"), "2048+300 Local\\admit-7 ^1y forge coquille\n");
+        assert_eq!(ledger_line(5, 0, "", Rank::default(), None, "vm"), "5+0 - ^0n vm\n");
+        // Cores: a token after the rank, so the memory, key and rank of an older reader are read as before.
+        let with = ledger_line(2048, 300, r"Local\admit-7", rank, Some(6), "forge coquille");
+        assert_eq!(with, "2048+300 Local\\admit-7 ^1y ~6 forge coquille\n");
+        let older = |t: &str| {
+            let mut w = t.trim_end().splitn(3, ' ');
+            let (m, b) = w.next().unwrap().split_once('+').unwrap();
+            (m.parse::<u64>().unwrap(), b.parse::<u64>().unwrap(), w.next().unwrap().to_string(), rank_and_name(w.next().unwrap()).0)
+        };
+        assert_eq!(older(&with), (2048, 300, r"Local\admit-7".to_string(), rank), "an older reader counts the same memory");
+        let e = parse_ledger_line(&with).unwrap();
+        assert_eq!((e.cores, e.name.as_str()), (Some(6), "forge coquille"));
+        let e = parse_ledger_line("5+0 - ^0n ~x vm\n").unwrap();
+        assert_eq!((e.cores, e.name.as_str()), (None, "~x vm"), "a name that only looks like cores stays a name");
         assert_eq!(claim_line(900, 2, "ai"), "900 ^2n ai\n");
     }
 }

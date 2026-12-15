@@ -111,6 +111,7 @@ The profile is detected (RAM, battery, server), then can be chosen.
 
 | Key | Values | Role |
 |---|---|---|
+| `reserve-cores` | cores | kept from every job of the door (default 0, section 10) |
 | `profile` | the table above | starting values |
 | `reserve-system` | `auto` or MB | the system's share |
 | `goal` | `fastest`, `quiet`, `battery` | what is optimized |
@@ -151,7 +152,35 @@ and does not (stopped by the kernel after a grace) · Linux without systemd (cgr
   port), two families growing at once can pass the total by what they grew in that time; a lost warning (the
   port does not guarantee delivery) is caught by the low-memory event.
 
-## 10. Built, and what is not yet
+## 10. Cores: the same door, never a second one
+A heavy job takes memory AND cores; two doors would be two ledgers, two locks and two judges that can disagree
+(the memory door admits, the core door refuses, each holding what the other waits for). So the ONE door counts
+both, under the same machine lock, in the same ledger line.
+- **The count**: usable cores = the machine's logical cores (asked of the OS, never written) − `reserve-cores`
+  (default 0: the weight below already gives the human the cores first, and a lone build given every core is
+  never slower). A job declares the cores it keeps busy as a range
+  (`cores: min..max`, a build's `-j`, a render's threads); it gets what fits between them, said to it in
+  `ADMIT_CORES` and in every variable the caller names (`cores_vars`: `CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`;
+  admit knows no tool's name).
+- **Rank decides, not order**: cores held by jobs of a LOWER priority never make a job wait. Cores are not
+  memory: sharing them slows, it never freezes, so the more important job starts at once and the kernel gives it
+  the cores first (its weight, below). A job waits only for cores held by jobs at least as important as itself.
+- **The kernel weighs it, never caps it**: a weight by rank (Linux: the scope's `CPUWeight`; Windows: the job's
+  priority class, IDLE / BELOW_NORMAL / NORMAL). ⚠️ No CPU quota or rate cap: a capped job is slower even on an
+  idle machine (measured on builds, 2026-12-06). macOS: no weight from the door (declared), the caller's own
+  priority only.
+- **Undeclared = none**: a job or a ledger line without a core count (an older reader, a long-lived server)
+  counts as no core. ⚠️ NEVER as every core: a long-lived undeclared job at least as important (an AI server that
+  runs for hours, mostly idle) would make every build wait for its end while it may use no processor at all.
+  Cores are not memory: guessing low only slows, the kernel weight still orders the work. A caller that keeps
+  cores busy declares them.
+- **Refuse only the impossible**: a minimum above the usable cores, named with both numbers.
+
+Attacks closed here: a build with `-j` = every core beside a bench VM made every step of the bench miss its time
+budget (2026-12-15, a static step 5.3 s for 4.5); the operator's answer then was « the door should also look at the
+cores ». Two builds each taking all cores: the second gets what is left or waits for the first, never both at once.
+
+## 11. Built, and what is not yet
 Built and tested:
 - admission by addition, kernel ceiling per job, relay by rank and yield, wait on kernel events, WSL units counted
   once, `--learn` (measured peak per name, never lowered, grown at the ceiling);

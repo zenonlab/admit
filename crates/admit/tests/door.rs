@@ -26,6 +26,33 @@ fn eater() {
             v.resize(mb << 20, 1);
             assert_eq!(v[v.len() / 2], 1);
         }
+        Ok(r) if r.starts_with("cores:") => {
+            // `cores:<given>:<priority>`: told its cores, and weighed by the kernel for its rank (never capped).
+            let (given, prio) = r[6..].split_once(':').unwrap();
+            // macOS: no weight exists to read (declared in DESIGN.md section 10), the rank is only parsed.
+            let prio: u8 = prio.parse().unwrap();
+            let _ = prio;
+            assert_eq!(std::env::var(admit::CORES_VAR).ok().as_deref(), Some(given), "cores not told");
+            assert_eq!(std::env::var("ADMIT_TEST_JOBS").ok().as_deref(), Some(given), "the caller's own job-count variable not told");
+            #[cfg(windows)]
+            {
+                unsafe extern "system" {
+                    fn GetCurrentProcess() -> isize;
+                    fn GetPriorityClass(h: isize) -> u32;
+                }
+                // SAFETY: the pseudo-handle of this process.
+                let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+                assert_eq!(class, admit::decide::cores::windows_priority_class(prio), "the job's priority class is not its rank's");
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(scope) = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string))).filter(|p| p.contains("admit-")) {
+                let w = std::fs::read_to_string(format!("/sys/fs/cgroup{scope}/cpu.weight")).expect("scope weight readable");
+                assert_eq!(w.trim(), admit::decide::cores::linux_cpu_weight(prio).to_string(), "the scope's CPUWeight is not its rank's");
+            }
+            if cfg!(windows) {
+                assert!(std::env::var("WSLENV").unwrap_or_default().split(':').any(|e| e == admit::CORES_VAR), "cores not handed to WSL");
+            }
+        }
         Ok("hold") => {
             let mut s = String::new();
             let _ = std::io::stdin().read_to_string(&mut s);
@@ -42,7 +69,7 @@ fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
 }
 
 fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
-    admit::Request { name, max_mb, min_mb: None, wait, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false, wsl_unit: None }
+    admit::Request { name, max_mb, wait, ..Default::default() }
 }
 
 #[test]
@@ -58,6 +85,9 @@ fn door() {
         std::env::set_var("ADMIT_LEDGER", base.join("ledger"));
     }
     let me = std::env::current_exe().unwrap();
+    // The default a caller extends is the SAFE one: a heavy job waits, declares no cores, asks no WSL unit.
+    let d = admit::Request::default();
+    assert!(d.wait && d.cores.is_none() && d.cores_vars.is_empty() && d.wsl_unit.is_none() && !d.yields, "{d:?}");
     let left = admit::memory_left_mb().expect("memory left readable on every supported OS");
     assert!(left > 2_500, "test needs 2.5 GB free, has {left} MB");
 
@@ -226,5 +256,58 @@ fn door() {
         Ok(ok) => assert!(ok && seen, "the waiter never waited behind the claim (seen {seen})"),
         Err(e) => panic!("a request behind a claim alone was not kept waiting: {e}"),
     }
+
+    // 8. CORES through the same door (DESIGN.md section 10): a build holding every usable core makes another build
+    //    wait (refused here: no wait), never the human's job, which gets what it asked and reads it in ADMIT_CORES;
+    //    a minimum above the machine is refused by name; the ledger says each job's cores.
+    let usable = admit::machine_cores().expect("cores readable on every supported OS");
+    let cores = |name, priority, min, max| admit::Request { priority, cores: Some((min, max)), cores_vars: &["ADMIT_TEST_JOBS"], ..req(name, 64, false) };
+    let mut all = admit::run(&cores("all cores", 1, usable, usable), &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("a build of every core admitted on an idle door");
+    assert_eq!(all.hold().cores(), Some(usable));
+    assert!(admit::running().iter().any(|j| j.name == "all cores" && j.cores == Some(usable)), "the ledger lost the cores");
+    match admit::run(&cores("second build", 1, 1, 1), &me, child("eat:1")) {
+        Err(admit::Error::Cores(e)) => assert!(e.contains(&format!("hold {usable} of {usable}")) && e.contains("all cores"), "{e}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a second build was told cores a build as important already holds"),
+    }
+    let want = usable.min(4);
+    let mut human = admit::run(&cores("human", 2, 1, 4), &me, child(&format!("cores:{want}:2"))).expect("the human's job never waits for builds' cores");
+    assert_eq!(human.hold().cores(), Some(want));
+    assert!(human.wait().unwrap().success(), "the job did not read its cores in {}", admit::CORES_VAR);
+    match admit::run(&cores("too many", 1, usable + 1, usable + 1), &me, child("eat:1")) {
+        Err(admit::Error::Cores(e)) => assert!(e.contains(&format!("at least {} cores", usable + 1)) && e.contains(&format!("{usable} at most")), "{e}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a job asking more cores than the machine has started"),
+    }
+    drop(all.child().stdin.take());
+    assert!(all.wait().unwrap().success());
+    drop(all);
+    // A background job (rank 0) once the build is gone: the whole machine, weighed lowest by the kernel.
+    let mut bg = admit::run(&cores("background", 0, 1, usable), &me, child(&format!("cores:{usable}:0"))).expect("background admitted on an idle door");
+    assert!(bg.wait().unwrap().success(), "the background job was not weighed for rank 0");
+    // A build WAITING for cores wakes when the build of the same rank holding them dies, even killed with its hold
+    // still alive (no ledger change): the kernel's exit of a holder at least as important is what it waits on.
+    let mut holder = admit::run(&cores("holder build", 1, usable, usable), &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("holder admitted");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let me2 = me.clone();
+    std::thread::spawn(move || {
+        let r = admit::run(&admit::Request { priority: 1, cores: Some((1, 1)), ..admit::Request { name: "waiting build", max_mb: 64, ..Default::default() } }, &me2, child("eat:1"));
+        let _ = tx.send(r.map(|mut j| j.wait().is_ok_and(|s| s.success())).map_err(|e| e.to_string()));
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(400)).is_err(), "a build started on cores a build as important holds");
+    holder.child().kill().unwrap();
+    match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(Ok(true)) => {}
+        other => panic!("the waiting build never woke at the holder's death: {other:?}"),
+    }
+    drop(holder);
     let _ = std::fs::remove_dir_all(&base);
 }

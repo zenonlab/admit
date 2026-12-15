@@ -159,6 +159,9 @@ const CREATE_SUSPENDED: u32 = 0x4;
 const EXTENDED_LIMIT_CLASS: i32 = 9;
 const PROCESS_ID_LIST_CLASS: i32 = 3;
 const LIMIT_JOB_MEMORY: u32 = 0x200;
+/// JOB_OBJECT_LIMIT_PRIORITY_CLASS: every process of the job runs at `BasicLimit::priority` (Microsoft,
+/// JOBOBJECT_BASIC_LIMIT_INFORMATION); the rank's weight, DESIGN.md section 10.
+const LIMIT_PRIORITY_CLASS: u32 = 0x20;
 const LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 const MB: u64 = 1024 * 1024;
 
@@ -506,7 +509,8 @@ pub fn spawn(mut cmd: Command, _plan: Plan, req: &crate::Request) -> Result<(Chi
     // SAFETY: handle owned; name NUL-terminated.
     let job = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wkey.as_ptr()) }).ok_or_else(|| format!("job object: {}", io::Error::last_os_error()))?;
     let mut lim = ExtendedLimit::default();
-    lim.basic.flags = LIMIT_JOB_MEMORY | LIMIT_KILL_ON_JOB_CLOSE;
+    lim.basic.flags = LIMIT_JOB_MEMORY | LIMIT_KILL_ON_JOB_CLOSE | LIMIT_PRIORITY_CLASS;
+    lim.basic.priority = admit_decide::cores::windows_priority_class(req.priority);
     lim.job_memory = (req.max_mb.saturating_mul(MB)).min(usize::MAX as u64) as usize;
     // SAFETY: `lim` is a local of the documented size for class 9.
     if unsafe { SetInformationJobObject(job.0, EXTENDED_LIMIT_CLASS, (&lim as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {

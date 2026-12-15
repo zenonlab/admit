@@ -2,7 +2,8 @@
 //! as the library: same ledger, same lock, same addition, same kernel ceiling, same relay.
 //!
 //!   admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB]
-//!             [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]
+//!             [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...]
+//!             -- <program> [args...]
 //!   admit status
 //!
 //! `run` waits for room (unless --no-wait), runs the command under its ceiling and exits with its code.
@@ -11,7 +12,9 @@
 //! `learn-first-mb`; `--max` is then only a cap. `--again-at-ceiling` (idempotent jobs only: a render, a build):
 //! a run that failed AT its ceiling starts again with more, at most `AGAIN_MAX` times.
 //! `--yields`: when a more important job asks for the room, the command is stopped and started again once the
-//! door lets it back (the restart is admit's, the caller sees one run). Exit 4 = refused by the door (named on
+//! door lets it back (the restart is admit's, the caller sees one run). `--cores`: the cores the command keeps busy
+//! (DESIGN.md section 10); it reads what it got in `ADMIT_CORES` and in every `--cores-var` it names
+//! (its own job-count variable: `CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`). Exit 4 = refused by the door (named on
 //! stderr), 2 = bad usage.
 //! ⚠️ NEVER a second way of deciding: everything goes through `admit::run`; this file only parses and relays.
 
@@ -39,6 +42,8 @@ struct Args {
     wait: bool,
     no_window: bool,
     wsl_unit: Option<String>,
+    cores: Option<(u32, u32)>,
+    cores_vars: Vec<String>,
     learn: bool,
     again: bool,
     program: String,
@@ -46,7 +51,7 @@ struct Args {
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, learn: false, again: false, program: String::new(), rest: Vec::new() };
+    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, cores: None, cores_vars: Vec::new(), learn: false, again: false, program: String::new(), rest: Vec::new() };
     let mut max = None;
     let mut i = 0;
     let num = |v: Option<&String>, k: &str| -> Result<u64, String> { v.ok_or(format!("{k} needs a number"))?.parse().map_err(|_| format!("{k} needs a number of MB")) };
@@ -84,6 +89,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--no-window" => a.no_window = true,
             "--learn" => a.learn = true,
             "--again-at-ceiling" => a.again = true,
+            "--cores" => {
+                a.cores = Some(args.get(i + 1).and_then(|v| admit::decide::cores::parse_cores(v)).ok_or("--cores needs N or MIN-MAX (1 or more)")?);
+                i += 1;
+            }
+            "--cores-var" => {
+                a.cores_vars.push(args.get(i + 1).ok_or("--cores-var needs a variable name")?.clone());
+                i += 1;
+            }
             "--wsl-unit" => {
                 a.wsl_unit = Some(args.get(i + 1).ok_or("--wsl-unit needs <distro>/<unit>")?.clone());
                 i += 1;
@@ -175,6 +188,7 @@ fn run(a: &Args) -> ExitCode {
             None => eprintln!("admit: {}: ceiling {max_mb} MB (first run, learn-first-mb)", a.name),
         }
     }
+    let cores_vars: Vec<&str> = a.cores_vars.iter().map(String::as_str).collect();
     let req = admit::Request {
         name: &a.name,
         max_mb,
@@ -185,6 +199,8 @@ fn run(a: &Args) -> ExitCode {
         yields: a.yields,
         windows_creation_flags: if a.no_window { 0x0800_0000 } else { 0 },
         wsl_unit: a.wsl_unit.as_deref(),
+        cores: a.cores,
+        cores_vars: &cores_vars,
     };
     loop {
         let job = admit::run(&req, &a.program, |c| {
@@ -294,6 +310,13 @@ fn status() -> ExitCode {
     for h in admit::holders(&s) {
         println!("  {} ceiling {} MB, may still take {} MB", h.name, h.max_mb, h.may_grow_mb());
     }
+    let cores = admit::machine_cores();
+    let usable = cores.map_or("unreadable".into(), |c| admit::decide::cores::usable_cores(c, s.reserve_cores).to_string());
+    println!("cores: {usable} usable of {} (reserve-cores {})", cores.map_or("?".into(), |c| c.to_string()), s.reserve_cores);
+    for j in admit::running() {
+        let c = j.cores.map_or("undeclared (counted as none)".to_string(), |c| c.to_string());
+        println!("  {} (pid {}, priority {}) cores {c}", j.name, j.pid, j.priority);
+    }
     ExitCode::SUCCESS
 }
 
@@ -329,7 +352,7 @@ fn main() -> ExitCode {
         Some("sentinel") => sentinel::main(&args[1..]),
         Some("jobs") => jobs(&args[1..]),
         _ => {
-            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] -- <program> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]");
+            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...] -- <program> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]");
             ExitCode::from(USAGE)
         }
     }

@@ -255,6 +255,9 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             }
             c.args(["--scope", "--quiet", "--collect"]).arg(format!("--unit={unit}"));
             c.arg(format!("--property=MemoryMax={}M", req.max_mb)).arg("--property=MemorySwapMax=0");
+            // The rank's kernel weight (DESIGN.md section 10): the human's work gets the cores first. ⚠️ NEVER a
+            // CPUQuota: a capped job is slower even on an idle machine.
+            c.arg(format!("--property=CPUWeight={}", admit_decide::cores::linux_cpu_weight(req.priority)));
             c.arg("--").arg(program);
             (c, Plan(Some(unit)))
         }

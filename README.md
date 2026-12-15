@@ -1,4 +1,4 @@
-# admit: a memory door compiled into your programs
+# admit: a memory and cores door compiled into your programs
 
 A machine with no page file freezes when the sum of what its programs commit reaches its RAM. Watching
 memory cannot prevent it: a build commits gigabytes between two looks. An addition can.
@@ -7,7 +7,7 @@ memory cannot prevent it: a build commits gigabytes between two looks. An additi
 calls `admit::run` instead of `Command::spawn`:
 
 ```rust
-let req = admit::Request { name: "build", max_mb: 4096, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 1, yields: true, wsl_unit: None };
+let req = admit::Request { name: "build", max_mb: 4096, priority: 1, yields: true, cores: Some((1, 16)), cores_vars: &["CARGO_BUILD_JOBS"], ..Default::default() };
 let mut job = admit::run(&req, "cargo", |c| { c.args(["build", "--release"]); })?;
 let status = job.wait()?;
 ```
@@ -126,6 +126,18 @@ The owner of a yielding job looks at `hold.asked_to_yield()` in its own watch tu
 hold, and starts it again with `wait: true`: the door lets it back once the more important job is done.
 A ledger line written before ranks reads as priority 0, never asked: mixed versions stay safe.
 
+## Cores, through the same door
+A request may declare the cores it keeps busy, `cores: Some((min, max))` (a build's job count, a render's threads).
+Under the same lock and ledger reading as the memory, it gets what fits between them: the machine's logical cores
+(asked of the OS) minus `reserve-cores`, minus what jobs AT LEAST AS IMPORTANT already hold. Cores held by less
+important jobs never make it wait: sharing cores slows, it never freezes, and the kernel weighs every job by its
+rank (Linux: the scope's `CPUWeight`; Windows: the job's priority class, IDLE / BELOW_NORMAL / NORMAL). There is no
+hard CPU cap: a capped job is slower even on an idle machine. The job reads what it got in `ADMIT_CORES` (also
+carried to WSL through `WSLENV`); `Hold::cores` says it. A request without `cores` never waits for cores, and
+other requests count it as none (a long-lived server must not stop every build; the kernel weight still orders it). A minimum above the machine is refused by name
+(`Error::Cores`). A program that reads its job count under its own name gets it there too: `cores_vars:
+&["CARGO_BUILD_JOBS"]` (the caller names them; admit knows none). CLI: `admit run --cores N|MIN-MAX [--cores-var NAME]...`; `admit status` lists each job's cores.
+
 ## The machine file
 `%ProgramData%\admit\machine.conf` (Windows), `/etc/admit.conf` (Unix), or the file `ADMIT_MACHINE_CONF`
 names. Absent: a 3072 MB floor and no reserve.
@@ -134,9 +146,10 @@ names. Absent: a 3072 MB floor and no reserve.
     learn-first-mb 1024           # the first ceiling of a learned job (admit run --learn)
     reserve vmmemWSL 10240        # a process that grows outside admit up to a cap the kernel enforces
     reserve RamDyn.exe 12288      # (a VM capped by its hypervisor, a RAM disk capped by its size)
+    reserve-cores 2               # cores never given to a job of the door (default 0)
 
 A reserved process counts its cap minus what it already holds (Windows: a process no handle opens, such as a
-VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` / `learn-first-mb` or a
+VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` / `learn-first-mb` / `reserve-cores` or a
 bad number is refused by name, never defaulted.
 
 ## What it does not cover

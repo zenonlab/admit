@@ -13,6 +13,11 @@ const ROLE: &str = "ADMIT_CLI_ROLE";
 fn role() {
     match std::env::var(ROLE).as_deref() {
         Ok(r) if r.starts_with("exit:") => std::process::exit(r[5..].parse().unwrap()),
+        // `cores:<n>`: exits 0 only when admit told it n cores.
+        Ok(r) if r.starts_with("cores:") => {
+            let told = |v: &str| std::env::var(v).ok().as_deref() == Some(&r[6..]);
+            std::process::exit(i32::from(!(told("ADMIT_CORES") && told("MY_JOBS"))));
+        }
         Ok(r) if r.starts_with("eat:") => {
             let v = vec![1u8; r[4..].parse::<usize>().unwrap() << 20];
             std::process::exit(i32::from(v[v.len() / 2] != 1));
@@ -210,6 +215,14 @@ fn the_program_is_the_same_door() {
     // The command's own exit code passes through.
     let o = admit(&base).args(["run", "--max", "256", "--"]).args(role_args(&me)).env(ROLE, "exit:7").output().unwrap();
     assert_eq!(o.status.code(), Some(7));
+    // --cores: the range is decided by the same door and told in ADMIT_CORES; a bad range is usage, the impossible
+    // refused by name (exit 4).
+    let o = admit(&base).args(["run", "--max", "256", "--cores", "1-1", "--cores-var", "MY_JOBS", "--"]).args(role_args(&me)).env(ROLE, "cores:1").output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(admit(&base).args(["run", "--max", "256", "--cores", "0", "--"]).args(role_args(&me)).output().unwrap().status.code(), Some(2));
+    let o = admit(&base).args(["run", "--max", "256", "--cores", "100000", "--"]).args(role_args(&me)).output().unwrap();
+    assert_eq!(o.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("asks at least 100000 cores"), "{}", String::from_utf8_lossy(&o.stderr));
 
     // The relay: a yielding command (priority 1) gives way to a more important one and starts again by itself.
     let mark = base.join("yield");

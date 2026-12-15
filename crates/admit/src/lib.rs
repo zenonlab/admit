@@ -44,6 +44,9 @@ pub enum Error {
     Refused(Refusal),
     /// The OS refused something (lock, ledger, spawn, job object), named.
     Os(String),
+    /// The cores asked can never be given here (the minimum is above every usable core), or `wait` was false while
+    /// jobs at least as important held them: every number said (DESIGN.md section 10).
+    Cores(String),
 }
 
 impl fmt::Display for Error {
@@ -52,6 +55,7 @@ impl fmt::Display for Error {
             Error::Settings(e) => write!(f, "admit: machine file: {e}"),
             Error::Refused(r) => write!(f, "admit: REFUSED: {r}"),
             Error::Os(e) => write!(f, "admit: {e}"),
+            Error::Cores(e) => write!(f, "admit: REFUSED: {e}"),
         }
     }
 }
@@ -90,6 +94,24 @@ pub struct Request<'a> {
     /// out of « memory left » (the WSL pool), so counting the job as « may still take » all of it counted it
     /// twice. Unreadable = counted whole (the safe direction). Elsewhere = refused by `run`.
     pub wsl_unit: Option<&'a str>,
+    /// The cores the job keeps busy, `Some((min, max))` (a build's job count, a render's threads): it gets what fits
+    /// between them (`admit_decide::cores::cores_fit`, under the same lock as the memory), reads it in
+    /// `ADMIT_CORES`, and the kernel weighs it by `priority` (never a hard cap: DESIGN.md section 10). `None` =
+    /// undeclared: never waits for cores itself, and other requests count it as none (DESIGN.md section 10).
+    pub cores: Option<(u32, u32)>,
+    /// More variables that carry the cores given, for a program that reads its job count under its own name
+    /// (`CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`): the caller names them, admit knows none. Empty = `ADMIT_CORES` only.
+    /// A name with `=` or NUL is refused before anything starts.
+    pub cores_vars: &'a [&'a str],
+}
+
+/// Every field at its safe value, so a caller writes `Request { name, max_mb, ..Default::default() }` and a field
+/// added later never breaks it. ⚠️ `wait` is TRUE here: a heavy job that cannot start waits, never fails at once
+/// (the fleet's heavy-door gate refuses `wait: false`). `name` and `max_mb` are always the caller's to set.
+impl Default for Request<'_> {
+    fn default() -> Self {
+        Request { name: "", max_mb: 0, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false, wsl_unit: None, cores: None, cores_vars: &[] }
+    }
 }
 
 /// A running job. Keep it while the child runs: dropping it ends the job's whole process tree on Windows
@@ -106,6 +128,7 @@ pub struct Hold {
     entry: PathBuf,
     ceiling: bool,
     max_mb: u64,
+    cores: Option<u32>,
     pid: u32,
     kernel: os::Kernel,
 }
@@ -119,6 +142,10 @@ impl Hold {
     /// The ceiling asked (MB).
     pub fn max_mb(&self) -> u64 {
         self.max_mb
+    }
+    /// The cores given (what `ADMIT_CORES` said to the job); `None` when the request declared none.
+    pub fn cores(&self) -> Option<u32> {
+        self.cores
     }
     /// The most the job ever held at once (MB), as the kernel counts it: Windows any time (even after the
     /// exit), Linux while the job runs; `None` where unknown. A caller compares it with `max_mb` to learn the
@@ -419,6 +446,8 @@ pub struct Running {
     pub yields: bool,
     /// Seconds since its entry was written (its start); `None` when the system cannot tell.
     pub age_s: Option<u64>,
+    /// Cores it was given; `None` = undeclared (counted by the door as none).
+    pub cores: Option<u32>,
 }
 
 /// The jobs running through the door now (dead entries removed), oldest pid first.
@@ -431,6 +460,7 @@ pub fn running() -> Vec<Running> {
             priority: e.rank.priority,
             yields: e.rank.yields,
             age_s: fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()),
+            cores: e.cores,
         })
         .collect()
 }
@@ -565,7 +595,40 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let mut asked: Vec<PathBuf> = Vec::new();
     loop {
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
+        if let Some(bad) = req.cores_vars.iter().find(|v| v.is_empty() || v.contains(['=', '\0'])) {
+            return Err(Error::Cores(format!("{}: {bad:?} cannot name an environment variable", req.name)));
+        }
         let entries = live_entries(&dir);
+        // CORES first, same lock, same ledger reading (DESIGN.md section 10: one door, never two judges).
+        let given = match req.cores {
+            None => None,
+            Some((min, max)) => {
+                let busy: Vec<admit_decide::cores::CoresHeld> = entries
+                    .iter()
+                    .map(|(_, pid, e)| admit_decide::cores::CoresHeld { name: format!("{} (pid {pid})", e.name), cores: e.cores, priority: e.rank.priority })
+                    .collect();
+                match admit_decide::cores::cores_fit(machine_cores(), settings.reserve_cores, &busy, req.priority, min, max) {
+                    admit_decide::cores::CoreFit::Given(n) => Some(n),
+                    admit_decide::cores::CoreFit::Impossible { usable, min } => {
+                        return Err(Error::Cores(format!("{} asks at least {min} cores, a job of this machine gets {usable} at most (reserve-cores keeps the rest)", req.name)));
+                    }
+                    admit_decide::cores::CoreFit::Wait { usable, held, biggest } => {
+                        let who = biggest.map(|(n, c)| format!(", the most by {n}: {c}")).unwrap_or_default();
+                        if !req.wait {
+                            return Err(Error::Cores(format!("{} asks at least {min} cores: jobs as important hold {held} of {usable}{who}", req.name)));
+                        }
+                        // Only jobs at least as important hold what this one waits for: their end, or a ledger change,
+                        // wakes it (the kernel, never a timer).
+                        let waitable: Vec<u32> = entries.iter().filter(|(_, _, e)| e.rank.priority >= req.priority).map(|(_, pid, _)| *pid).collect();
+                        let watch = os::LedgerWatch::new(&dir);
+                        drop(lock);
+                        report.waiting();
+                        os::wait_any_exit(&waitable, watch.as_ref(), None).map_err(|e| Error::Os(format!("waiting for cores: {e}")))?;
+                        continue;
+                    }
+                }
+            }
+        };
         let mut held = held_from(&entries, &settings);
         // The room more important waiting requests were promised is held too: a job that gave way, or a
         // newcomer, never takes it first.
@@ -583,17 +646,17 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         // The beside part is fixed: what is left for the ceiling is the room minus it.
         let room = left.map(|l| l.saturating_sub(req.beside_mb));
         let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(room, &held, settings.floor_mb, min, req.max_mb));
-        let sized = Request { max_mb: want, ..req.clone() };
+        let sized = Request { max_mb: want, cores: given.map(|n| (n, n)), ..req.clone() };
         let req = &sized;
         match admit_decide::admit(left, &held, settings.floor_mb, req.max_mb.saturating_add(req.beside_mb)) {
             Ok(()) => {
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);
-                tell_ceiling(&mut cmd, req.max_mb);
+                tell_ceiling(&mut cmd, req.max_mb, given, req.cores_vars);
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
-                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields }, req.name);
+                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields }, given, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
                 if let Err(e) = write_entry(&entry, &line) {
                     drop(kernel);
@@ -612,7 +675,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 drop(claim);
                 drop(lock);
                 let pid = child.id();
-                return Ok(Job { child, hold: Hold { entry, ceiling, max_mb: req.max_mb, pid, kernel } });
+                return Ok(Job { child, hold: Hold { entry, ceiling, max_mb: req.max_mb, cores: given, pid, kernel } });
             }
             Err(refusal) => {
                 let waitable: Vec<u32> = entries.iter().map(|(_, pid, _)| *pid).collect();
@@ -669,18 +732,37 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
 /// kernel ceiling does not reach (a VM, WSL, a container) applies the SAME number there.
 pub const CEILING_VAR: &str = "ADMIT_CEILING_MB";
 
-/// Gives the child its ceiling in `ADMIT_CEILING_MB`. Windows: the name is also added to WSLENV, the list WSL
-/// carries from Windows to Linux processes (Microsoft, "Share environment variables between Windows and
-/// WSL"), so a WSL child sees it too; WSLENV set by `configure` is extended, never replaced.
-fn tell_ceiling(cmd: &mut Command, ceiling_mb: u64) {
+/// The variable a job reads to learn how many cores it was given (`Request::cores`): its job count (cargo
+/// `-j`, render threads, a VM's processors). Absent when the request declared none.
+pub const CORES_VAR: &str = "ADMIT_CORES";
+
+/// The machine's logical cores as the OS gives them to this process (affinity and cgroup limits included);
+/// `None` when it cannot say (then a job gets its minimum, never a refusal for a number nobody read).
+pub fn machine_cores() -> Option<u32> {
+    std::thread::available_parallelism().ok().and_then(|n| u32::try_from(n.get()).ok())
+}
+
+/// Gives the child its ceiling in `ADMIT_CEILING_MB` and its cores in `ADMIT_CORES`. Windows: the names are also
+/// added to WSLENV, the list WSL carries from Windows to Linux processes (Microsoft, "Share environment variables
+/// between Windows and WSL"), so a WSL child sees them too; WSLENV set by `configure` is extended, never replaced.
+fn tell_ceiling(cmd: &mut Command, ceiling_mb: u64, cores: Option<u32>, cores_vars: &[&str]) {
     cmd.env(CEILING_VAR, ceiling_mb.to_string());
+    let mut names = vec![CEILING_VAR];
+    if let Some(n) = cores {
+        for name in std::iter::once(&CORES_VAR).chain(cores_vars) {
+            cmd.env(name, n.to_string());
+            names.push(*name);
+        }
+    }
     if cfg!(windows) {
         let set = cmd.get_envs().find(|(k, _)| *k == "WSLENV").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
-        let cur = set.or_else(|| std::env::var("WSLENV").ok()).unwrap_or_default();
-        if !cur.split(':').any(|e| e.split('/').next() == Some(CEILING_VAR)) {
-            let joined = if cur.is_empty() { CEILING_VAR.to_string() } else { format!("{cur}:{CEILING_VAR}") };
-            cmd.env("WSLENV", joined);
+        let mut cur = set.or_else(|| std::env::var("WSLENV").ok()).unwrap_or_default();
+        for name in names {
+            if !cur.split(':').any(|e| e.split('/').next() == Some(name)) {
+                cur = if cur.is_empty() { name.to_string() } else { format!("{cur}:{name}") };
+            }
         }
+        cmd.env("WSLENV", cur);
     }
 }
 
