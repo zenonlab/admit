@@ -175,6 +175,9 @@ both, under the same machine lock, in the same ledger line.
   Cores are not memory: guessing low only slows, the kernel weight still orders the work. A caller that keeps
   cores busy declares them.
 - **Refuse only the impossible**: a minimum above the usable cores, named with both numbers.
+- **Nested = the parent's cores**: a request from a process that inherited `ADMIT_CORES` (it runs inside a door job:
+  a test that starts builds, forge under WSL started by forge on Windows) gets at most those cores, never waits and
+  is written without cores. ⚠️ Deciding it at the door would make it wait for cores its own parent holds: forever.
 
 Attacks closed here: a build with `-j` = every core beside a bench VM made every step of the bench miss its time
 budget (2026-12-15, a static step 5.3 s for 4.5); the operator's answer then was « the door should also look at the

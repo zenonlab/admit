@@ -600,8 +600,13 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         }
         let entries = live_entries(&dir);
         // CORES first, same lock, same ledger reading (DESIGN.md section 10: one door, never two judges).
+        // ⚠️ Nested (this process runs inside a door job that holds cores, its ADMIT_CORES inherited): the parent's
+        // cores, never waited for (it would wait for its own parent: forever), never counted twice in the ledger.
+        let inherited = std::env::var(CORES_VAR).ok().and_then(|v| v.trim().parse::<u32>().ok());
+        let nested = req.cores.and_then(|(_, max)| admit_decide::cores::nested_cores(inherited, max));
         let given = match req.cores {
             None => None,
+            Some(_) if nested.is_some() => nested,
             Some((min, max)) => {
                 let busy: Vec<admit_decide::cores::CoresHeld> = entries
                     .iter()
@@ -656,7 +661,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
-                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields }, given, req.name);
+                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields }, if nested.is_some() { None } else { given }, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
                 if let Err(e) = write_entry(&entry, &line) {
                     drop(kernel);

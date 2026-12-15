@@ -56,6 +56,14 @@ pub fn cores_fit(machine: Option<u32>, reserve: u32, held: &[CoresHeld], priorit
     CoreFit::Wait { usable, held: taken, biggest }
 }
 
+/// A request made from INSIDE a door job that holds cores (`inherited` = the `ADMIT_CORES` its own process was
+/// given: a test that starts builds, forge under WSL started by forge on Windows): those cores are the parent's. It
+/// gets at most them, never waits and is never counted again. ⚠️ Without this, the child waits for cores its own
+/// parent holds until the parent ends: forever (deadlock). `None` = not nested, decide at the door.
+pub fn nested_cores(inherited: Option<u32>, max: u32) -> Option<u32> {
+    inherited.filter(|p| *p >= 1).map(|p| max.max(1).min(p))
+}
+
 /// `"4"` or `"2-8"` (the CLI's `--cores`): (min, max). Zero, a reversed range or text = None.
 pub fn parse_cores(text: &str) -> Option<(u32, u32)> {
     let (a, b) = text.split_once('-').unwrap_or((text, text));
@@ -141,6 +149,15 @@ mod tests {
         assert_eq!(cores_fit(Some(8), 1, &[], 1, 8, 8), CoreFit::Impossible { usable: 7, min: 8 });
         assert_eq!(cores_fit(None, 0, &[h("x", None, 9)], 0, 3, 8), CoreFit::Given(3));
         assert_eq!(cores_fit(Some(8), 0, &[], 1, 0, 0), CoreFit::Given(1), "a zero range is one core at least");
+    }
+
+    #[test]
+    fn a_nested_request_gets_its_parents_cores_and_never_waits() {
+        assert_eq!(nested_cores(Some(6), 12), Some(6), "never more than the parent holds");
+        assert_eq!(nested_cores(Some(6), 2), Some(2));
+        assert_eq!(nested_cores(Some(6), 0), Some(1));
+        assert_eq!(nested_cores(None, 8), None, "not nested: the door decides");
+        assert_eq!(nested_cores(Some(0), 8), None, "a zero inherited is no parent");
     }
 
     #[test]

@@ -53,6 +53,19 @@ fn eater() {
                 assert!(std::env::var("WSLENV").unwrap_or_default().split(':').any(|e| e == admit::CORES_VAR), "cores not handed to WSL");
             }
         }
+        // `nest`: started inside a door job holding cores, starts a build of its own WITHOUT waiting.
+        Ok("nest") => {
+            let me = std::env::current_exe().unwrap();
+            let req = admit::Request { name: "nested", max_mb: 64, priority: 1, cores: Some((1, 64)), wait: false, ..Default::default() };
+            let mut j = admit::run(&req, &me, |c| {
+                c.args(["--exact", "eater", "--test-threads=1", "--quiet"]).env(ROLE, "eat:1").stdout(Stdio::null()).stderr(Stdio::null());
+            })
+            .expect("a build started from inside a door job was refused its parent's cores");
+            let parent: u32 = std::env::var(admit::CORES_VAR).unwrap().parse().unwrap();
+            assert_eq!(j.hold().cores(), Some(parent));
+            assert!(admit::running().iter().any(|r| r.name == "nested" && r.cores.is_none()), "a nested job's cores counted twice");
+            assert!(j.wait().unwrap().success());
+        }
         Ok("hold") => {
             let mut s = String::new();
             let _ = std::io::stdin().read_to_string(&mut s);
@@ -83,6 +96,8 @@ fn door() {
     unsafe {
         std::env::set_var("ADMIT_MACHINE_CONF", &conf);
         std::env::set_var("ADMIT_LEDGER", base.join("ledger"));
+        // Tests decide at the door: a forge that runs them inside a door job hands down ADMIT_CORES (nested).
+        std::env::remove_var(admit::CORES_VAR);
     }
     let me = std::env::current_exe().unwrap();
     // The default a caller extends is the SAFE one: a heavy job waits, declares no cores, asks no WSL unit.
@@ -309,5 +324,9 @@ fn door() {
         other => panic!("the waiting build never woke at the holder's death: {other:?}"),
     }
     drop(holder);
+    // 9. Nested: a build started from INSIDE a door job holding every core gets its parent's cores at once (it would
+    //    otherwise wait for its own parent: forever), and its ledger line counts no core a second time.
+    let mut parent = admit::run(&cores("parent build", 1, usable, usable), &me, child("nest")).expect("parent admitted");
+    assert!(parent.wait().unwrap().success(), "the nested build waited, was refused, or was counted twice");
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -36,7 +36,7 @@ fn role() {
 
 fn admit(base: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_admit"));
-    c.env("ADMIT_MACHINE_CONF", base.join("machine.conf")).env("ADMIT_LEDGER", base.join("ledger"));
+    c.env("ADMIT_MACHINE_CONF", base.join("machine.conf")).env("ADMIT_LEDGER", base.join("ledger")).env_remove("ADMIT_CORES");
     c
 }
 
