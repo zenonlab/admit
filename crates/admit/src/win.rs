@@ -603,10 +603,7 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 pub fn spawn(mut cmd: Command, _plan: Plan, req: &crate::Request) -> Result<(Child, Kernel, String, bool), String> {
     // SAFETY: plain value.
     let me = unsafe { GetCurrentProcessId() };
-    let key = format!("Global\\admit-job-{me}-{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-    let wkey = wide(OsStr::new(&key));
-    // SAFETY: handle owned; name NUL-terminated.
-    let job = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wkey.as_ptr()) }).ok_or_else(|| format!("job object: {}", io::Error::last_os_error()))?;
+    let (job, key) = fresh_job((0..64).map(|_| format!("Global\\admit-job-{me}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))))?;
     let mut lim = ExtendedLimit::default();
     lim.basic.flags = LIMIT_JOB_MEMORY | LIMIT_KILL_ON_JOB_CLOSE | LIMIT_PRIORITY_CLASS;
     lim.basic.priority = admit_decide::cores::windows_priority_class(req.priority);
@@ -624,10 +621,28 @@ pub fn spawn(mut cmd: Command, _plan: Plan, req: &crate::Request) -> Result<(Chi
         // SAFETY: as above; a child we cannot cap never runs.
         unsafe { TerminateProcess(ph, 1) };
         let _ = child.wait();
-        return Err(format!("job assignment: {e}"));
+        return Err(format!("job assignment into {key}: {e}"));
     }
     resume_threads(child.id());
     Ok((child, Kernel(job), key, true))
+}
+
+/// The first of `names` that names NO existing job, created now. 🛑 CreateJobObjectW OPENS a job that already
+/// has the name (documented: ERROR_ALREADY_EXISTS, handle to the existing object): a job left by an earlier admit
+/// whose pid Windows reused, or anyone's. Adopting it would put the child under another job's limits, or fail its
+/// assignment (17/12/2026, a bench VM copy: « job assignment: access denied (os error 5) », QEMU never started).
+fn fresh_job(names: impl Iterator<Item = String>) -> Result<(Owned, String), String> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    for key in names {
+        let wkey = wide(OsStr::new(&key));
+        // SAFETY: handle owned; name NUL-terminated.
+        let job = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wkey.as_ptr()) }).ok_or_else(|| format!("job object {key}: {}", io::Error::last_os_error()))?;
+        // SAFETY: plain call, read right after CreateJobObjectW on this thread.
+        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            return Ok((job, key));
+        }
+    }
+    Err("job object: every name tried already exists".into())
 }
 
 /// Resumes every thread of `pid` (a suspended child has one).
@@ -702,6 +717,20 @@ mod tests {
         let seen = processes_named("System");
         assert!(!seen.is_empty(), "the System process was not even listed");
         assert!(seen.iter().all(Option::is_some), "a present process read as unknown: its whole cap would be reserved again: {seen:?}");
+    }
+
+    /// 17/12/2026: CreateJobObjectW opens a job that already has the name; a child assigned into a job of another
+    /// admit (pid reused) was refused « access denied ». A name already taken is passed over, never adopted.
+    #[test]
+    fn a_job_name_already_taken_is_never_adopted() {
+        let me = std::process::id();
+        let taken = format!("Local\\admit-test-taken-{me}");
+        let free = format!("Local\\admit-test-free-{me}");
+        let (_held, k) = fresh_job([taken.clone()].into_iter()).expect("the first name was free");
+        assert_eq!(k, taken);
+        let (_job, k) = fresh_job([taken.clone(), free.clone()].into_iter()).expect("a free name was offered");
+        assert_eq!(k, free, "the job already named {taken} was adopted");
+        assert!(fresh_job([taken].into_iter()).is_err(), "only taken names, yet a job was given");
     }
 }
 
