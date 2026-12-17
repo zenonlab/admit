@@ -470,6 +470,22 @@ pub fn idle_step(first: Option<(u64, u64)>, now: (u64, u64), window_ms: u64, bus
     }
 }
 
+/// Whether a job's idleness is judged at all: the machine allows idle stops (`idle-stop`) AND the job accepted
+/// it (`idle_stop` / `--stops-when-idle`). Either one off = never stopped as idle, however quiet.
+pub fn idle_opted(machine_on: bool, job_on: bool) -> bool {
+    machine_on && job_on
+}
+
+/// When a waiting request looks again at one opted-in job: its step's own time, or, when its processor time was
+/// unreadable this turn (`None`), after one window. 2026-12-17 (Linux CI): a job read just after its start, before
+/// systemd had made its scope, was unreadable once and never read again; the request waited until it ended.
+pub fn idle_look(step: Option<&IdleStep>, window_ms: u64) -> Option<u64> {
+    match step {
+        Some(s) => s.look_in_ms,
+        None => Some(window_ms.max(1)),
+    }
+}
+
 /// The ancestors of process `me` (parent first), as far as the chain is TRUE: a parent that started after its
 /// child is another process that took a dead parent's pid (Windows keeps the dead parent's id), and ends the
 /// walk. A request never counts, waits for or asks to yield its own ancestors: when one is a door job its ceiling
@@ -1035,6 +1051,25 @@ mod idle_tests {
         assert_eq!(idle_step(Some((1_000, 50)), (11_000, 9_050), 10_000, 5), IdleStep { idle: false, first: (11_000, 9_050), look_in_ms: Some(10_000) });
         assert_eq!(idle_step(Some((1_000, 50)), (4_000, 10), 10_000, 5).first, (4_000, 10), "time went back: new window");
         assert_eq!(idle_step(Some((1_000, 50)), (10_999, 50), 10_000, 5).look_in_ms, Some(1), "never a zero wait");
+    }
+
+    #[test]
+    fn only_a_job_that_accepted_it_on_a_machine_that_allows_it_is_judged_idle() {
+        assert!(idle_opted(true, true));
+        assert!(!idle_opted(true, false), "a job that never accepted an idle stop was judged");
+        assert!(!idle_opted(false, true), "idle-stop off on the machine was ignored");
+        assert!(!idle_opted(false, false));
+    }
+
+    #[test]
+    fn an_unreadable_job_is_read_again_after_a_window() {
+        assert_eq!(idle_look(None, 1_000), Some(1_000), "unreadable once = never judged again");
+        assert_eq!(idle_look(None, 0), Some(1));
+        let undecided = idle_step(None, (5_000, 10), 1_000, 2);
+        assert_eq!(idle_look(Some(&undecided), 1_000), undecided.look_in_ms);
+        let idle = idle_step(Some((0, 10)), (2_000, 10), 1_000, 2);
+        assert!(idle.idle);
+        assert_eq!(idle_look(Some(&idle), 1_000), None, "an idle job decided needs no more look");
     }
 
     /// 10 <- 5 <- 3 <- 1 (pid <- parent); 7 reused the pid of a dead parent after its child started.

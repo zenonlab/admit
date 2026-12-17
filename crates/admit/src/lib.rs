@@ -761,13 +761,18 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let mut steps: Vec<Option<admit_decide::IdleStep>> = Vec::with_capacity(entries.len());
                 for (i, (path, _, e)) in entries.iter().enumerate() {
                     steps.push(None);
-                    let Some(c) = (settings.idle_stop && e.rank.idle_stop).then(|| cpu.get(i).copied().flatten()).flatten() else { continue };
-                    let step = admit_decide::idle_step(samples.get(path).copied(), (now, c), window_ms, settings.idle_busy_pct);
-                    samples.insert(path.clone(), step.first);
-                    if let Some(ms) = step.look_in_ms {
+                    if !admit_decide::idle_opted(settings.idle_stop, e.rank.idle_stop) {
+                        continue;
+                    }
+                    let step = cpu.get(i).copied().flatten().map(|c| admit_decide::idle_step(samples.get(path).copied(), (now, c), window_ms, settings.idle_busy_pct));
+                    if let Some(s) = &step {
+                        samples.insert(path.clone(), s.first);
+                    }
+                    // Unreadable NOW is read again after a window (pure: idle_look), never forgotten.
+                    if let Some(ms) = admit_decide::idle_look(step.as_ref(), window_ms) {
                         next_look = Some(next_look.map_or(ms, |n| n.min(ms)));
                     }
-                    steps[i] = Some(step);
+                    steps[i] = step;
                 }
                 // Needs of every LIVE job (read each turn: a needer may start or end while this request waits).
                 let live_needs: Vec<Vec<String>> =
