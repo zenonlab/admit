@@ -338,6 +338,16 @@ fn each_process_parent(mut f: impl FnMut(u32, u32)) {
     }
 }
 
+/// Each process's parent (one toolhelp snapshot, read once per request): the pid that started it. ⚠️ Windows keeps a
+/// dead parent's id: `admit_decide::ancestors` checks start times before trusting it.
+pub fn parents() -> impl Fn(u32) -> Option<u32> {
+    let mut map = std::collections::HashMap::new();
+    each_process_parent(|p, pp| {
+        map.insert(p, pp);
+    });
+    move |p| map.get(&p).copied()
+}
+
 /// The OS's own directory, asked of the OS (GetSystemWindowsDirectoryW), lower case, ending with a separator.
 fn windows_dir() -> Option<String> {
     let mut b = [0u16; 520];

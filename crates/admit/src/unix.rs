@@ -197,16 +197,40 @@ fn zombie(pid: u32) -> bool {
         }
         const PROC_PIDTBSDINFO: c_int = 3;
         const SZOMB: u32 = 5;
-        // struct proc_bsdinfo is 136 bytes; only pbi_status (2nd u32) is read.
+        // struct proc_bsdinfo is 136 bytes; only pbi_status (2nd u32) is read. 🛑 `arg` MUST be non-zero: XNU looks a
+        // zombie up only then (proc_info.c, `findzomb`); with 0 a zombie is « no such process », counted alive.
         let mut info = [0u32; 34];
         // SAFETY: a local buffer of the size given.
-        let n = unsafe { proc_pidinfo(pid as c_int, PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as c_int) };
+        let n = unsafe { proc_pidinfo(pid as c_int, PROC_PIDTBSDINFO, 1, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as c_int) };
         return n as usize == std::mem::size_of_val(&info) && info[1] == SZOMB;
     }
     #[cfg(not(target_os = "macos"))]
     {
         fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| t.rfind(')').and_then(|i| t[i + 1..].trim_start().chars().next())) == Some('Z')
     }
+}
+
+/// A process's parent: Linux the 2nd field after the LAST ')' of /proc/<pid>/stat; macOS `pbi_ppid` (5th u32 of
+/// struct proc_bsdinfo, proc_pidinfo PROC_PIDTBSDINFO). Read on demand along one chain.
+pub fn parents() -> impl Fn(u32) -> Option<u32> {
+    parent_of
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut std::ffi::c_void, size: c_int) -> c_int;
+    }
+    let mut info = [0u32; 34];
+    // SAFETY: a local buffer of the size given.
+    let n = unsafe { proc_pidinfo(pid as c_int, 3, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as c_int) };
+    (n as usize == std::mem::size_of_val(&info)).then_some(info[4])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn parent_of(pid: u32) -> Option<u32> {
+    let t = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    t[t.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
 }
 
 /// What a ledger job holds: its cgroup's `memory.current` when it runs in an admit scope; otherwise unknown

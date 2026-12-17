@@ -182,6 +182,10 @@ both, under the same machine lock, in the same ledger line.
 - **Nested = the parent's cores**: a request from a process that inherited `ADMIT_CORES` (it runs inside a door job:
   a test that starts builds, forge under WSL started by forge on Windows) gets at most those cores, never waits and
   is written without cores. ⚠️ Deciding it at the door would make it wait for cores its own parent holds: forever.
+- **Nested = never its own ancestors' memory**: a request skips every ledger entry of its own process chain
+  (`admit_decide::ancestors`, parents checked by start time, since Windows keeps a dead parent's id). Their ceiling
+  already holds the request's memory; counting it would make a build started by a test under a door job wait for
+  its own grandparent's room, forever (2026-12-17). Door test case 13.
 
 Attacks closed here: a build with `-j` = every core beside a bench VM made every step of the bench miss its time
 budget (2026-12-15, a static step 5.3 s for 4.5); the operator's answer then was « the door should also look at the
@@ -224,7 +228,7 @@ Not built yet (each one a task, none dropped):
 3. Linux without systemd: cgroup v2 written directly (today: said NOT GUARANTEED).
 4. Tests on a disposable session for: processes started before the sentinel, elevated processes, two sessions.
 
-Nested jobs (measured 2026-12-17): Windows runs a job at the LOWEST priority class of its job chain, so a rank-2 job started from inside a rank-1 build runs at BelowNormal. The rank is a weight, never a promotion past the parent; the door test expects the lower of the two classes.
+Nested jobs (measured 2026-12-17): Windows runs a job at the LOWEST priority class of its job chain, so a rank-2 job started from inside a rank-1 build runs at BelowNormal (a hosted CI runner's own job kept rank 1 at Normal). The rank is a weight, never a promotion past the parent; the door test reads the class written in the job's OWN limits, never the effective class, which the jobs above decide.
 
 ## 12. A wait that is never blind (2026-12-17)
 Paid: a build waited 25 minutes at the door while what held the room did nothing (a VM between two benches, a

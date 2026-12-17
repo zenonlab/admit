@@ -642,12 +642,15 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let mut reported = std::time::Instant::now();
     // The « outside only » mark of the claim written (`None` = no claim written yet).
     let mut claim_outside: Option<bool> = None;
+    // This process and its ancestors: never counted, waited for or asked to yield (their ceiling holds this request).
+    let mut lineage = admit_decide::ancestors(std::process::id(), &os::parents(), &os::start_time);
+    lineage.push(std::process::id());
     loop {
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
         if let Some(bad) = req.cores_vars.iter().find(|v| v.is_empty() || v.contains(['=', '\0'])) {
             return Err(Error::Cores(format!("{}: {bad:?} cannot name an environment variable", req.name)));
         }
-        let entries = live_entries(&dir);
+        let entries: Vec<_> = live_entries(&dir).into_iter().filter(|(_, pid, _)| !lineage.contains(pid)).collect();
         // CORES first, same lock, same ledger reading (DESIGN.md section 10: one door, never two judges).
         // ⚠️ Nested (this process runs inside a door job that holds cores, its ADMIT_CORES inherited): the parent's
         // cores, never waited for (it would wait for its own parent: forever), never counted twice in the ledger.

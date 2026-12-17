@@ -470,6 +470,25 @@ pub fn idle_step(first: Option<(u64, u64)>, now: (u64, u64), window_ms: u64, bus
     }
 }
 
+/// The ancestors of process `me` (parent first), as far as the chain is TRUE: a parent that started after its
+/// child is another process that took a dead parent's pid (Windows keeps the dead parent's id), and ends the
+/// walk. A request never counts, waits for or asks to yield its own ancestors: when one is a door job its ceiling
+/// already holds this request's memory (Windows nested job, Linux scope). 2026-12-17: a test run inside a
+/// forge job started a build that waited for its own grandparent, forever. At most 64 levels.
+pub fn ancestors(me: u32, parent_of: &dyn Fn(u32) -> Option<u32>, start_of: &dyn Fn(u32) -> Option<u64>) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur = me;
+    while out.len() < 64 {
+        let Some(p) = parent_of(cur).filter(|p| *p != 0 && *p != cur && *p != me && !out.contains(p)) else { break };
+        match (start_of(p), start_of(cur)) {
+            (Some(sp), Some(sc)) if sp <= sc => out.push(p),
+            _ => break,
+        }
+        cur = p;
+    }
+    out
+}
+
 /// Whether a waiting request (re)writes its claim: none written yet, or its « outside only » mark changed.
 /// 🛑 Never at every turn: each write wakes every waiter (two waiters would wake each other forever).
 pub fn claim_rewrite(written: Option<bool>, outside_only: bool) -> bool {
@@ -1016,6 +1035,38 @@ mod idle_tests {
         assert_eq!(idle_step(Some((1_000, 50)), (11_000, 9_050), 10_000, 5), IdleStep { idle: false, first: (11_000, 9_050), look_in_ms: Some(10_000) });
         assert_eq!(idle_step(Some((1_000, 50)), (4_000, 10), 10_000, 5).first, (4_000, 10), "time went back: new window");
         assert_eq!(idle_step(Some((1_000, 50)), (10_999, 50), 10_000, 5).look_in_ms, Some(1), "never a zero wait");
+    }
+
+    /// 10 <- 5 <- 3 <- 1 (pid <- parent); 7 reused the pid of a dead parent after its child started.
+    #[test]
+    fn a_request_knows_its_true_ancestors_only() {
+        let parent = |p: u32| match p {
+            10 => Some(5),
+            5 => Some(3),
+            3 => Some(1),
+            1 => Some(0),
+            20 => Some(7),
+            30 => Some(30),
+            _ => None,
+        };
+        let start = |p: u32| match p {
+            1 => Some(1),
+            3 => Some(3),
+            5 => Some(5),
+            10 => Some(10),
+            7 => Some(50),
+            20 => Some(20),
+            30 => Some(30),
+            _ => None,
+        };
+        assert_eq!(ancestors(10, &parent, &start), vec![5, 3, 1]);
+        assert_eq!(ancestors(20, &parent, &start), Vec::<u32>::new(), "a parent born after its child is not its parent");
+        assert_eq!(ancestors(30, &parent, &start), Vec::<u32>::new(), "a process is never its own parent");
+        assert_eq!(ancestors(99, &parent, &start), Vec::<u32>::new());
+        let same = |p: u32| if p == 10 { Some(10) } else { Some(5) };
+        assert_eq!(ancestors(10, &parent, &same), vec![5, 3, 1], "started in the same tick: still its parent");
+        let looping = |p: u32| Some(if p == 2 { 4 } else { 2 });
+        assert_eq!(ancestors(4, &looping, &|_| Some(0)), vec![2], "a loop ends");
     }
 
     #[test]
