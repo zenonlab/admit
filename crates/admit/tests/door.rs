@@ -27,8 +27,13 @@ fn eater() {
             assert_eq!(v[v.len() / 2], 1);
         }
         Ok(r) if r.starts_with("cores:") => {
-            // `cores:<given>:<priority>`: told its cores, and weighed by the kernel for its rank (never capped).
-            let (given, prio) = r[6..].split_once(':').unwrap();
+            // `cores:<given>:<priority>:<outer class>`: told its cores, and weighed by the kernel for its rank (never
+            // capped). <outer class> = the class the test itself runs at (0 = none read): a nested job never runs
+            // above the lowest class of its parent jobs (measured 17/12: rank 2 inside forge's rank-1 job = BelowNormal).
+            let (given, rest) = r[6..].split_once(':').unwrap();
+            let (prio, outer) = rest.split_once(':').unwrap();
+            let outer: u32 = outer.parse().unwrap();
+            let _ = outer;
             // macOS: no weight exists to read (declared in DESIGN.md section 10), the rank is only parsed.
             let prio: u8 = prio.parse().unwrap();
             let _ = prio;
@@ -42,7 +47,7 @@ fn eater() {
                 }
                 // SAFETY: the pseudo-handle of this process.
                 let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
-                assert_eq!(class, admit::decide::cores::windows_priority_class(prio), "the job's priority class is not its rank's");
+                assert_eq!(class, lower_class(admit::decide::cores::windows_priority_class(prio), outer), "the job's priority class is not its rank's");
             }
             #[cfg(target_os = "linux")]
             if let Some(scope) = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string))).filter(|p| p.contains("admit-")) {
@@ -74,6 +79,34 @@ fn eater() {
     }
 }
 
+/// Windows: the lower of two priority classes (IDLE < BELOW_NORMAL < NORMAL < above); 0 = no outer class read.
+/// The kernel runs a nested job at the most restrictive class of its job chain (Microsoft, Nested Jobs).
+#[cfg(windows)]
+fn lower_class(rank: u32, outer: u32) -> u32 {
+    let order = |c: u32| match c {
+        0x40 => 0,
+        0x4000 => 1,
+        0x20 => 2,
+        _ => 3,
+    };
+    if outer != 0 && order(outer) < order(rank) { outer } else { rank }
+}
+
+/// The class this test process runs at (a forge job imposes its own), handed to the cores children.
+fn outer_class() -> u32 {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetPriorityClass(h: isize) -> u32;
+        }
+        // SAFETY: the pseudo-handle of this process.
+        unsafe { GetPriorityClass(GetCurrentProcess()) }
+    }
+    #[cfg(not(windows))]
+    0
+}
+
 fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
     let role = role.to_string();
     move |c: &mut Command| {
@@ -91,7 +124,8 @@ fn door() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let conf = base.join("machine.conf");
-    std::fs::write(&conf, "floor-mb 0\n").unwrap();
+    // A 1 s idle window: case 10 measures idleness without a minute's wait.
+    std::fs::write(&conf, "floor-mb 0\nidle-window-s 1\nwait-report-s 0\n").unwrap();
     // SAFETY: set once, before any thread of this test reads them; `eater` never reads them.
     unsafe {
         std::env::set_var("ADMIT_MACHINE_CONF", &conf);
@@ -290,7 +324,13 @@ fn door() {
         Ok(_) => panic!("a second build was told cores a build as important already holds"),
     }
     let want = usable.min(4);
-    let mut human = admit::run(&cores("human", 2, 1, 4), &me, child(&format!("cores:{want}:2"))).expect("the human's job never waits for builds' cores");
+    // The child's own assertion is printed (libtest writes it on stdout): a red names which fact the job did not get.
+    let told = child(&format!("cores:{want}:2:{}", outer_class()));
+    let mut human = admit::run(&cores("human", 2, 1, 4), &me, |c| {
+        told(c);
+        c.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    })
+    .expect("the human's job never waits for builds' cores");
     assert_eq!(human.hold().cores(), Some(want));
     assert!(human.wait().unwrap().success(), "the job did not read its cores in {}", admit::CORES_VAR);
     match admit::run(&cores("too many", 1, usable + 1, usable + 1), &me, child("eat:1")) {
@@ -302,7 +342,7 @@ fn door() {
     assert!(all.wait().unwrap().success());
     drop(all);
     // A background job (rank 0) once the build is gone: the whole machine, weighed lowest by the kernel.
-    let mut bg = admit::run(&cores("background", 0, 1, usable), &me, child(&format!("cores:{usable}:0"))).expect("background admitted on an idle door");
+    let mut bg = admit::run(&cores("background", 0, 1, usable), &me, child(&format!("cores:{usable}:0:{}", outer_class()))).expect("background admitted on an idle door");
     assert!(bg.wait().unwrap().success(), "the background job was not weighed for rank 0");
     // A build WAITING for cores wakes when the build of the same rank holding them dies, even killed with its hold
     // still alive (no ledger change): the kernel's exit of a holder at least as important is what it waits on.
@@ -328,5 +368,51 @@ fn door() {
     //    otherwise wait for its own parent: forever), and its ledger line counts no core a second time.
     let mut parent = admit::run(&cores("parent build", 1, usable, usable), &me, child("nest")).expect("parent admitted");
     assert!(parent.wait().unwrap().success(), "the nested build waited, was refused, or was counted twice");
+
+    // 10. IDLE (DESIGN.md section 12): a rank-2 job doing nothing that accepted it is asked to stop by a rank-0
+    //     request that needs its room, once the kernel's processor time showed it quiet over the window; a busy
+    //     job of rank 2 would never be. 2026-12-17: a VM idle between benches held a build 25 minutes.
+    let mut vm = admit::run(&admit::Request { priority: 2, idle_stop: true, ..req("idle vm", 1_000, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("idle vm admitted");
+    // Processor time is the kernel's count of the job (Windows job object, Linux admit scope): without one (macOS, Linux
+    // without systemd) nothing is ever called idle, and the request simply waits for the end.
+    let measured = vm.ceiling_enforced();
+    let left = admit::memory_left_mb().unwrap();
+    let watcher = std::thread::spawn(move || {
+        let mut who = None;
+        for _ in 0..500 {
+            who = vm.hold().asked_to_yield();
+            if who.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(vm.child().stdin.take());
+        let _ = vm.wait();
+        drop(vm);
+        who
+    });
+    let mut low = admit::run(&admit::Request { priority: 0, ..req("background", left - 700, true) }, &me, child("eat:1")).expect("the idle job's room was given");
+    assert!(low.wait().unwrap().success());
+    drop(low);
+    let who = watcher.join().unwrap();
+    if measured {
+        assert_eq!(who.as_deref(), Some("background"), "the idle job was never asked to stop");
+    }
+
+    // 11. A LEASE: memory held outside any process (a disk image in a RAM disk) is registered without waiting
+    //     and counted as held, whole, by every door.
+    let lease = admit::run(&admit::Request { lease: true, ..req("disk image", 900, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("a lease is registered without asking room");
+    let s = admit::settings().unwrap();
+    let h = admit::holders(&s).into_iter().find(|h| h.name.starts_with("disk image (lease")).expect("the lease is not counted");
+    assert_eq!((h.max_mb, h.used_mb), (900, Some(900)), "a lease counts its memory as held, whole");
+    drop(lease);
     let _ = std::fs::remove_dir_all(&base);
 }

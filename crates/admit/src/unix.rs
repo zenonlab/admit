@@ -109,8 +109,21 @@ mod mac {
 /// Resident MB of every process named `name` (Linux `/proc/<pid>/comm`). macOS: a present process cannot
 /// be found by name without private interfaces: a reserve there counts whole (one `None`).
 /// A WSL unit is a Windows-side notion (`Request::wsl_unit`, refused by `run` here): never measured.
-pub fn wsl_units_used_mb(_distro: &str, _units: &[&str]) -> Vec<(String, u64)> {
-    Vec::new()
+pub fn wsl_head(_distro: &str, _files: &[String]) -> String {
+    String::new()
+}
+
+/// A ledger job's processor time, ms: its admit scope's `cpu.stat` `usage_usec` (cgroup v2, the kernel's count of
+/// every process the scope ever held). Outside an admit scope (macOS, no systemd): `None`, never called idle.
+pub fn job_cpu_ms(pid: u32, _key: Option<&str>) -> Option<u64> {
+    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
+    if !path.rsplit('/').next()?.starts_with("admit-") {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/sys/fs/cgroup{path}/cpu.stat")).ok()?;
+    let us: u64 = stat.lines().find_map(|l| l.strip_prefix("usage_usec "))?.trim().parse().ok()?;
+    Some(us / 1000)
 }
 
 pub fn processes_named(name: &str) -> Vec<Option<u64>> {

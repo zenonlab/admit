@@ -152,6 +152,19 @@ pub struct Settings {
     pub policy_lines: Vec<(usize, Vec<String>)>,
     /// Cores kept for the human, never given to a job (`reserve-cores <n>`, default 0, DESIGN.md section 10).
     pub reserve_cores: u32,
+    /// How long a job must stay quiet to count as IDLE (`idle-window-s`, default 60, DESIGN.md section 12).
+    pub idle_window_s: u64,
+    /// Below this share of ONE core over the window, a job is idle (`idle-busy-pct`, default 2).
+    pub idle_busy_pct: u64,
+    /// A waiting request says what it waits for and who holds the room every this many seconds
+    /// (`wait-report-s`, default 60; 0 = never). Never a silent wait (2026-12-17: 25 minutes without a word).
+    pub wait_report_s: u64,
+    /// `idle-stop no` turns the idle stop off for the whole machine (a job's own opt-in is then ignored): the
+    /// human keeps every job running and waits instead. Default yes.
+    pub idle_stop: bool,
+    /// `backfill no`: a request waiting for memory held outside the door keeps holding back smaller ones (strict
+    /// order, the biggest never overtaken). Default yes.
+    pub backfill: bool,
 }
 
 impl Settings {
@@ -172,6 +185,14 @@ impl Settings {
 /// The floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
 pub const DEFAULT_FLOOR_MB: u64 = 3072;
 
+/// A job quiet for this long is idle (DESIGN.md section 12): long enough that a build between two crates or a VM
+/// between two tests is not taken for asleep, short enough that a waiting request is not kept a quarter hour.
+pub const DEFAULT_IDLE_WINDOW_S: u64 = 60;
+/// Under 2 % of one core: a VM's idle desktop, a loaded AI model nobody asks, a sleeping keeper (measured ~0-1 %).
+pub const DEFAULT_IDLE_BUSY_PCT: u64 = 2;
+/// A waiting request reports once a minute.
+pub const DEFAULT_WAIT_REPORT_S: u64 = 60;
+
 /// A learned job's first ceiling when the machine file says nothing: 2 GB, enough for most renders and
 /// builds; a job that needs more hits it once and learns (`learned_after`).
 pub const DEFAULT_LEARN_FIRST_MB: u64 = 2048;
@@ -184,6 +205,11 @@ impl Default for Settings {
             learn_first_mb: DEFAULT_LEARN_FIRST_MB,
             policy_lines: Vec::new(),
             reserve_cores: 0,
+            idle_window_s: DEFAULT_IDLE_WINDOW_S,
+            idle_busy_pct: DEFAULT_IDLE_BUSY_PCT,
+            wait_report_s: DEFAULT_WAIT_REPORT_S,
+            idle_stop: true,
+            backfill: true,
         }
     }
 }
@@ -194,13 +220,14 @@ impl Default for Settings {
 /// never a default (a typo would otherwise silently drop a reserve).
 /// The machine file's own keys; with `plan::POLICY_KEYS`, every key the file accepts. ⚠️ ONE list: the parser's
 /// refusal names them from here and `docs_tests` holds DESIGN.md and README.md to it.
-pub const MACHINE_KEYS: [&str; 4] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores"];
+pub const MACHINE_KEYS: [&str; 9] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores", "idle-window-s", "idle-busy-pct", "wait-report-s", "idle-stop", "backfill"];
 
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     let mut floor_seen = false;
     let mut learn_seen = false;
     let mut cores_seen = false;
+    let mut once = [false; 5];
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -225,6 +252,38 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 cores_seen = true;
             }
             ["reserve", name, v] => s.reserves.push(((*name).to_string(), num(v)?)),
+            [k @ ("idle-stop" | "backfill"), v] => {
+                let on = match *v {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(format!("line {}: {k} is yes or no, not « {v} »", i + 1)),
+                };
+                let (slot, seen) = if *k == "idle-stop" { (&mut s.idle_stop, &mut once[3]) } else { (&mut s.backfill, &mut once[4]) };
+                if *seen {
+                    return Err(format!("line {}: {k} given twice", i + 1));
+                }
+                *slot = on;
+                *seen = true;
+            }
+            [k @ ("idle-window-s" | "idle-busy-pct" | "wait-report-s"), v] => {
+                let n = v.parse::<u64>().map_err(|_| format!("line {}: « {v} » is not a number", i + 1))?;
+                let (slot, seen) = match *k {
+                    "idle-window-s" => (&mut s.idle_window_s, &mut once[0]),
+                    "idle-busy-pct" => (&mut s.idle_busy_pct, &mut once[1]),
+                    _ => (&mut s.wait_report_s, &mut once[2]),
+                };
+                if *seen {
+                    return Err(format!("line {}: {k} given twice", i + 1));
+                }
+                if *k == "idle-window-s" && n == 0 {
+                    return Err(format!("line {}: idle-window-s 0 would call every job idle", i + 1));
+                }
+                if *k == "idle-busy-pct" && n > 100 {
+                    return Err(format!("line {}: idle-busy-pct is a share of one core, 0 to 100", i + 1));
+                }
+                *slot = n;
+                *seen = true;
+            }
             [k, ..] if plan::POLICY_KEYS.contains(k) => s.policy_lines.push((i + 1, w.iter().map(|x| (*x).to_string()).collect())),
             _ => return Err(format!("line {}: unknown or malformed « {line} » (keys: {}, {})", i + 1, MACHINE_KEYS.join(", "), plan::POLICY_KEYS.join(", "))),
         }
@@ -242,6 +301,11 @@ pub struct Rank {
     /// `true`: its owner restarts it when asked to give way (`Hold::asked_to_yield`), so a more important job
     /// may ask it to stop. `false`: never asked, whatever its priority (a job that would lose its work).
     pub yields: bool,
+    /// `true` (DESIGN.md section 12): when it is measured IDLE, ANY waiting request may ask it to stop, whatever
+    /// both ranks, unless that request NEEDS it; its owner starts it again the day it is needed (a VM between
+    /// benches, a loaded model nobody asks). Implies `yields`. Token `i`: a reader that predates it fails the rank,
+    /// so it counts the job whole and never asks it: the safe direction.
+    pub idle_stop: bool,
 }
 
 fn clean_name(name: &str) -> String {
@@ -259,7 +323,8 @@ fn clean_name(name: &str) -> String {
 pub fn ledger_line(max_mb: u64, beside_mb: u64, key: &str, rank: Rank, cores: Option<u32>, name: &str) -> String {
     let key = if key.is_empty() { "-".to_string() } else { key.replace(char::is_whitespace, "_") };
     let cores = cores.map(|c| format!("~{c} ")).unwrap_or_default();
-    format!("{max_mb}+{beside_mb} {key} ^{}{} {cores}{}\n", rank.priority, if rank.yields { 'y' } else { 'n' }, clean_name(name))
+    let token = if rank.idle_stop { 'i' } else if rank.yields { 'y' } else { 'n' };
+    format!("{max_mb}+{beside_mb} {key} ^{}{token} {cores}{}\n", rank.priority, clean_name(name))
 }
 
 /// Splits an optional `~<cores> ` off the front of a name (a ledger line's tail after its rank).
@@ -276,12 +341,13 @@ fn cores_and_name(rest: String) -> (Option<u32>, String) {
 fn parse_rank(token: &str) -> Option<Rank> {
     let t = token.strip_prefix('^')?;
     let (p, y) = t.split_at(t.len().checked_sub(1)?);
-    let yields = match y {
-        "y" => true,
-        "n" => false,
+    let (yields, idle_stop) = match y {
+        "y" => (true, false),
+        "n" => (false, false),
+        "i" => (true, true),
         _ => return None,
     };
-    Some(Rank { priority: p.parse().ok()?, yields })
+    Some(Rank { priority: p.parse().ok()?, yields, idle_stop })
 }
 
 /// Splits `^<rank> <name>`; a rest without a rank (a line from before ranks) is rank 0, never asked to yield.
@@ -327,8 +393,12 @@ pub fn parse_ledger_name(file: &str) -> Option<(u32, u64)> {
 /// A request WAITING for room, written beside the ledger (`<pid>-<start>.<n>.want`) while it waits: a less
 /// important request counts it as held, so a job that gave way, or any newcomer of lower priority, never
 /// takes the room freed for it. Same rank token as a ledger line.
-pub fn claim_line(want_mb: u64, priority: u8, name: &str) -> String {
-    format!("{want_mb} ^{priority}n {}\n", clean_name(name))
+/// `outside` (DESIGN.md section 12, BACKFILL): the claimant waits only for memory held OUTSIDE the door (no job of
+/// the door can give it room), so its claim must not hold back a smaller request that fits NOW: it is written
+/// `^<p>o`, which no reader counts (a reader that predates it fails the rank and drops the claim, the same).
+/// 🛑 2026-12-17: a build waiting 25 min for a RAM disk to shrink held, by its claim, a VM that fitted.
+pub fn claim_line(want_mb: u64, priority: u8, name: &str, outside: bool) -> String {
+    format!("{want_mb} ^{priority}{} {}\n", if outside { 'o' } else { 'n' }, clean_name(name))
 }
 
 /// A claim read back: (MB wanted, priority, name); `None` = torn.
@@ -358,6 +428,66 @@ pub struct Candidate {
     pub held: usize,
     pub rank: Rank,
     pub born: u64,
+    /// Measured idle (`is_idle`): stopping it loses nothing.
+    pub idle: bool,
+    /// The waiting request needs it (`Request::needs` names it): never stopped for that request.
+    pub needed: bool,
+}
+
+/// Is a job idle? `first`/`now` = (unix ms, the job's processor time in ms). `None` = not measured long enough yet
+/// (then nobody is stopped on a guess). Idle = it used less than `busy_pct` % of ONE core over at least `window_ms`.
+/// ⚠️ Processor time is the kernel's own count (a job object's accounting, a cgroup's `cpu.stat`): never a name,
+/// never a list of « idle programs ». A time going backwards (another job reusing the key) = `None`.
+pub fn is_idle(first: (u64, u64), now: (u64, u64), window_ms: u64, busy_pct: u64) -> Option<bool> {
+    let elapsed = now.0.checked_sub(first.0)?;
+    let used = now.1.checked_sub(first.1)?;
+    if elapsed < window_ms.max(1) {
+        return None;
+    }
+    Some(used.saturating_mul(100) < busy_pct.saturating_mul(elapsed))
+}
+
+/// BACKFILL (DESIGN.md section 12): could the door's own jobs ever make room for this request? Room if every one of
+/// them ended = memory left + what they hold now. No: it waits only for memory held OUTSIDE the door, so its claim
+/// must hold back no smaller request that fits now (`claim_line(.., outside: true)`). Unreadable use = counted as
+/// nothing coming back (the safe direction: the claim then holds as before).
+pub fn door_cannot_help(left_mb: Option<u64>, door: &[Held], floor_mb: u64, want_mb: u64) -> bool {
+    let Some(left) = left_mb else { return false };
+    let back: u64 = door.iter().map(|h| h.used_mb.unwrap_or(0)).fold(0, u64::saturating_add);
+    want_mb.saturating_add(floor_mb) > left.saturating_add(back)
+}
+
+/// A unit's processor time from `cpu.stat` read by `head -v -n 1` (first line `usage_usec <n>`), in ms, by file.
+pub fn parse_cpu_blocks(text: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut file: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(f) = line.strip_prefix("==> ").and_then(|l| l.strip_suffix(" <==")) {
+            file = Some(f);
+        } else if let Some(f) = file.take() {
+            if let Some(us) = line.strip_prefix("usage_usec ").and_then(|v| v.trim().parse::<u64>().ok()) {
+                out.push((f.to_string(), us / 1000));
+            }
+        }
+    }
+    out
+}
+
+/// The `cpu.stat` of a WSL unit (same unit naming as `wsl_unit_cgroup_file`).
+pub fn wsl_unit_cpu_file(unit: &str) -> String {
+    wsl_unit_cgroup_file(unit).replace("/memory.current", "/cpu.stat")
+}
+
+/// A LEASE mark (`<entry>.lease`, DESIGN.md section 12): the MB of memory the entry holds OUTSIDE any process
+/// (a disk image in a RAM disk). One integer; anything else = `None` (then the entry counts as a plain job).
+pub fn parse_lease(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
+}
+
+/// The line a waiting request writes every `wait-report-s` (DESIGN.md section 12): what it asks, for how long it
+/// has waited, and who holds the room, so a long wait is never silent.
+pub fn waiting_report(name: &str, want_mb: u64, waited_s: u64, refusal: &Refusal) -> String {
+    format!("admit: {name} ({want_mb} MB) has waited {} min {} s: {refusal}", waited_s / 60, waited_s % 60)
 }
 
 /// Which running jobs to ask to give way so a job of `want_mb` at `priority` fits, or `None` when even all of
@@ -366,8 +496,15 @@ pub struct Candidate {
 /// Stopping one frees its whole entry: what it uses comes back to `left`, what it may still take leaves the sum.
 pub fn yield_plan(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64, priority: u8, candidates: &[Candidate]) -> Option<Vec<usize>> {
     let mut left = left_mb?;
-    let mut order: Vec<&Candidate> = candidates.iter().filter(|c| c.rank.yields && c.rank.priority < priority && c.held < held.len()).collect();
-    order.sort_by(|a, b| a.rank.priority.cmp(&b.rank.priority).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
+    // Asked: a job that yields and matters less, OR (DESIGN.md section 12) a job measured idle that accepts to be
+    // stopped when idle, whatever its rank; never one the request needs. Idle ones first (nothing is lost), then
+    // the least important, then the youngest.
+    let idle = |c: &Candidate| c.rank.idle_stop && c.idle;
+    let mut order: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| !c.needed && c.held < held.len() && (idle(c) || (c.rank.yields && c.rank.priority < priority)))
+        .collect();
+    order.sort_by(|a, b| idle(b).cmp(&idle(a)).then(a.rank.priority.cmp(&b.rank.priority)).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
     let mut gone = vec![false; held.len()];
     let mut chosen = Vec::new();
     for c in order {
@@ -671,6 +808,116 @@ mod fit_tests {
 }
 
 #[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    fn held3() -> Vec<Held> {
+        vec![
+            Held { name: "bench VM".into(), max_mb: 2_600, used_mb: Some(2_600) },
+            Held { name: "build".into(), max_mb: 4_000, used_mb: Some(4_000) },
+            Held { name: "fake PC disk".into(), max_mb: 5_500, used_mb: Some(5_500) },
+        ]
+    }
+
+    #[test]
+    fn an_idle_job_that_accepts_it_is_stopped_whatever_its_rank_and_a_needed_one_never() {
+        let i = Rank { priority: 2, yields: true, idle_stop: true };
+        let busy = Rank { priority: 0, yields: true, idle_stop: false };
+        let c = |held, rank, idle, needed| Candidate { held, rank, born: held as u64, idle, needed };
+        // A rank-2 idle VM goes for a rank-0 request; the busy build (rank 0, not less than 0) stays.
+        let plan = yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, true, false), c(1, busy, false, false)]);
+        assert_eq!(plan, Some(vec![0]));
+        // The same VM measured BUSY: nothing to ask, the request waits for it.
+        assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, false, false), c(1, busy, false, false)]), None);
+        // Idle but NEEDED by the request: never stopped for it.
+        assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, true, true)]), None);
+        // Idle but never accepted to be stopped (no `i`): kept.
+        let plain = Rank { priority: 0, yields: false, idle_stop: false };
+        assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 1, &[c(0, plain, true, false)]), None);
+        // Idle first, before a less important busy job that yields: nothing is lost.
+        let low = Rank { priority: 0, yields: true, idle_stop: false };
+        assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 2, &[c(1, low, false, false), c(0, i, true, false)]), Some(vec![0]));
+    }
+
+    #[test]
+    fn idle_is_measured_over_a_window_by_the_kernels_processor_time() {
+        // 60 s window, 2 % of one core = 1.2 s of processor time.
+        assert_eq!(is_idle((0, 0), (59_999, 0), 60_000, 2), None, "not measured long enough");
+        assert_eq!(is_idle((0, 0), (60_000, 1_199), 60_000, 2), Some(true));
+        assert_eq!(is_idle((0, 0), (60_000, 1_200), 60_000, 2), Some(false));
+        assert_eq!(is_idle((0, 500), (60_000, 400), 60_000, 2), None, "processor time going backwards: not this job");
+        assert_eq!(is_idle((10, 0), (5, 0), 60_000, 2), None);
+    }
+
+    #[test]
+    fn the_idle_stop_token_round_trips_and_an_older_reader_counts_it_whole() {
+        let rank = Rank { priority: 2, yields: true, idle_stop: true };
+        let line = ledger_line(2_600, 0, "-", rank, None, "bench VM");
+        assert_eq!(line, "2600+0 - ^2i bench VM\n");
+        assert_eq!(parse_ledger_line(&line).map(|e| e.rank), Some(rank));
+        // An older reader: `i` is no rank to it, so the token stays in the name and the rank is 0, never asked.
+        assert_eq!(parse_rank("^2x"), None);
+    }
+
+    #[test]
+    fn a_claim_waiting_only_for_outside_memory_holds_back_no_one() {
+        let out = claim_line(4_000, 2, "build", true);
+        assert_eq!(out, "4000 ^2o build\n");
+        assert_eq!(parse_claim_line(&out), None, "never counted: backfill");
+        assert_eq!(parse_claim_line(&claim_line(4_000, 2, "build", false)), Some((4_000, 2, "build".into())));
+    }
+
+    #[test]
+    fn the_three_idle_keys_are_read_once_and_bounded() {
+        let s = parse_settings("idle-window-s 30\nidle-busy-pct 5\nwait-report-s 0\n").unwrap();
+        assert_eq!((s.idle_window_s, s.idle_busy_pct, s.wait_report_s), (30, 5, 0));
+        let d = parse_settings("").unwrap();
+        assert_eq!((d.idle_window_s, d.idle_busy_pct, d.wait_report_s), (60, 2, 60));
+        assert!(parse_settings("idle-window-s 0\n").is_err());
+        assert!(parse_settings("idle-busy-pct 101\n").is_err());
+        assert!(parse_settings("wait-report-s 5\nwait-report-s 6\n").is_err());
+        assert!(parse_settings("idle-window-s x\n").is_err());
+    }
+
+    #[test]
+    fn a_request_the_door_cannot_help_is_told_apart() {
+        let door = [Held { name: "build".into(), max_mb: 4_000, used_mb: Some(3_000) }];
+        // 2 000 left + 3 000 back if the build ends = 5 000 >= 4 000 + 1 000: the door can help.
+        assert!(!door_cannot_help(Some(2_000), &door, 1_000, 4_000));
+        assert!(door_cannot_help(Some(2_000), &door, 1_000, 4_001));
+        assert!(!door_cannot_help(None, &door, 1_000, 99_999), "unreadable: the claim holds");
+        let unread = [Held { name: "x".into(), max_mb: 4_000, used_mb: None }];
+        assert!(door_cannot_help(Some(2_000), &unread, 1_000, 2_000));
+    }
+
+    #[test]
+    fn processor_time_and_leases_are_read_by_file() {
+        let t = "==> /sys/fs/cgroup/system.slice/a.scope/cpu.stat <==\nusage_usec 2500000\n\n==> /b/cpu.stat <==\nnope\n";
+        assert_eq!(parse_cpu_blocks(t), vec![("/sys/fs/cgroup/system.slice/a.scope/cpu.stat".to_string(), 2_500)]);
+        assert_eq!(wsl_unit_cpu_file("arch-apercu-hote.scope"), "/sys/fs/cgroup/system.slice/arch-apercu-hote.scope/cpu.stat");
+        assert_eq!(parse_lease("5508\n"), Some(5_508));
+        assert_eq!(parse_lease("x"), None);
+    }
+
+    #[test]
+    fn every_automation_can_be_turned_off() {
+        let s = parse_settings("idle-stop no\nbackfill no\n").unwrap();
+        assert!(!s.idle_stop && !s.backfill);
+        let d = parse_settings("").unwrap();
+        assert!(d.idle_stop && d.backfill);
+        assert!(parse_settings("idle-stop maybe\n").is_err());
+        assert!(parse_settings("backfill yes\nbackfill no\n").is_err());
+    }
+
+    #[test]
+    fn a_long_wait_says_what_it_waits_for() {
+        let r = admit(Some(5_000), &held3(), 3_000, 4_000).unwrap_err();
+        let line = waiting_report("build", 4_000, 125, &r);
+        assert!(line.starts_with("admit: build (4000 MB) has waited 2 min 5 s: memory left 5000 MB"), "{line}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -719,14 +966,14 @@ mod tests {
 
     #[test]
     fn a_job_that_matters_more_asks_the_least_important_youngest_yielding_jobs_only() {
-        let r = |priority, yields| Rank { priority, yields };
+        let r = |priority, yields| Rank { priority, yields, idle_stop: false };
         // left 8 000; held: an old build 3 000 (used 1 000), a young build 3 000 (used 500), a render 2 000
         // (used 0, never yields), the floor 1 000.
         let held = [h("old build", 3_000, Some(1_000)), h("young build", 3_000, Some(500)), h("render", 2_000, Some(0))];
         let c = [
-            Candidate { held: 0, rank: r(1, true), born: 10 },
-            Candidate { held: 1, rank: r(1, true), born: 20 },
-            Candidate { held: 2, rank: r(0, false), born: 5 },
+            Candidate { held: 0, rank: r(1, true), born: 10, idle: false, needed: false },
+            Candidate { held: 1, rank: r(1, true), born: 20, idle: false, needed: false },
+            Candidate { held: 2, rank: r(0, false), born: 5, idle: false, needed: false },
         ];
         // An AI answer (priority 2) of 2 000: stopping the young build alone frees 500 + 2 500: enough.
         assert!(admit(Some(8_000), &held, 1_000, 2_000).is_err());
@@ -739,7 +986,7 @@ mod tests {
         assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 1, &c), None);
         assert_eq!(yield_plan(None, &held, 1_000, 2_000, 2, &c), None);
         // The least important goes first, whatever its age.
-        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1 }, Candidate { held: 1, rank: r(1, true), born: 99 }];
+        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1, idle: false, needed: false }, Candidate { held: 1, rank: r(1, true), born: 99, idle: false, needed: false }];
         assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 2, &c2), Some(vec![0]));
     }
 
@@ -750,7 +997,7 @@ mod tests {
         assert_eq!(for_build, vec![h("ai answer (waiting, priority 2)", 5_000, Some(0))]);
         assert_eq!(claims_above(0, &claims).len(), 2);
         assert!(claims_above(2, &claims).is_empty());
-        let line = claim_line(5_000, 2, "^ai\nanswer");
+        let line = claim_line(5_000, 2, "^ai\nanswer", false);
         assert_eq!(parse_claim_line(&line), Some((5_000, 2, "ai answer".into())));
         assert_eq!(parse_claim_line("5000 x"), None);
         assert_eq!(parse_claim_name("12-34.7.want"), Some((12, 34)));
@@ -760,7 +1007,7 @@ mod tests {
 
     #[test]
     fn ledger_round_trip() {
-        let rank = Rank { priority: 2, yields: true };
+        let rank = Rank { priority: 2, yields: true, idle_stop: false };
         let e = parse_ledger_line(&ledger_line(2048, 300, "Global\\admit job", rank, Some(6), "^coquille\nbuild")).unwrap();
         assert_eq!(e, Entry { max_mb: 2048, beside_mb: 300, key: Some("Global\\admit_job".into()), rank, cores: Some(6), name: "coquille build".into() });
         assert_eq!(parse_ledger_line(&ledger_line(1, 0, "", Rank::default(), None, "x")).unwrap().key, None);
@@ -815,7 +1062,7 @@ mod docs_tests {
     /// parser ignores (expand), never reshape one. Red here = the format moved.
     #[test]
     fn ledger_and_claim_bytes_are_frozen_for_older_readers() {
-        let rank = Rank { priority: 1, yields: true };
+        let rank = Rank { priority: 1, yields: true, idle_stop: false };
         assert_eq!(ledger_line(2048, 300, r"Local\admit-7", rank, None, "forge coquille"), "2048+300 Local\\admit-7 ^1y forge coquille\n");
         assert_eq!(ledger_line(5, 0, "", Rank::default(), None, "vm"), "5+0 - ^0n vm\n");
         // Cores: a token after the rank, so the memory, key and rank of an older reader are read as before.
@@ -831,7 +1078,7 @@ mod docs_tests {
         assert_eq!((e.cores, e.name.as_str()), (Some(6), "forge coquille"));
         let e = parse_ledger_line("5+0 - ^0n ~x vm\n").unwrap();
         assert_eq!((e.cores, e.name.as_str()), (None, "~x vm"), "a name that only looks like cores stays a name");
-        assert_eq!(claim_line(900, 2, "ai"), "900 ^2n ai\n");
+        assert_eq!(claim_line(900, 2, "ai", false), "900 ^2n ai\n");
     }
 }
 

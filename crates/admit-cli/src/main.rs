@@ -4,8 +4,15 @@
 //!   admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB]
 //!             [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...]
 //!             -- <program> [args...]
+//!             [--stops-when-idle] [--needs NAME]...
+//!   admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]
 //!   admit status
 //!
+//! `--stops-when-idle` (DESIGN.md section 12): measured idle, the command is stopped when any request waits for its
+//! room (exit 5, « stopped while idle »): its owner starts it again the day it needs it. `--needs NAME`: the ledger
+//! job NAME (a VM, a lease) is never stopped for this one. `hold`: a LEASE of memory held outside any process (a
+//! disk image in a RAM disk): counted as held while `admit hold` lives; asked to give way, it runs the release
+//! command (its own, given here: never a command read from the shared ledger), then ends.
 //! `run` waits for room (unless --no-wait), runs the command under its ceiling and exits with its code.
 //! `--learn` (any program, any project): NO size written by a human. The ceiling comes from the peak the kernel
 //! measured on the job's last runs, kept under its `--name` (`admit::read_learned`); first run = the machine's
@@ -25,6 +32,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const REFUSED: u8 = 4;
+/// Stopped because idle and its room was asked for (`--stops-when-idle`): not a failure of the command.
+const IDLE_STOPPED: u8 = 5;
 const USAGE: u8 = 2;
 /// How often a yielding command's owner (this program) looks whether it is asked to give way: the same
 /// watch turn as forge's. The only timer here (asked vs not asked is not a kernel event).
@@ -46,12 +55,14 @@ struct Args {
     cores_vars: Vec<String>,
     learn: bool,
     again: bool,
+    idle_stop: bool,
+    needs: Vec<String>,
     program: String,
     rest: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, cores: None, cores_vars: Vec::new(), learn: false, again: false, program: String::new(), rest: Vec::new() };
+    let mut a = Args { name: String::new(), max_mb: 0, min_mb: None, beside_mb: 0, priority: 0, yields: false, wait: true, no_window: false, wsl_unit: None, cores: None, cores_vars: Vec::new(), learn: false, again: false, idle_stop: false, needs: Vec::new(), program: String::new(), rest: Vec::new() };
     let mut max = None;
     let mut i = 0;
     let num = |v: Option<&String>, k: &str| -> Result<u64, String> { v.ok_or(format!("{k} needs a number"))?.parse().map_err(|_| format!("{k} needs a number of MB")) };
@@ -85,6 +96,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 i += 1;
             }
             "--yields" => a.yields = true,
+            "--stops-when-idle" => a.idle_stop = true,
+            "--needs" => {
+                a.needs.push(args.get(i + 1).ok_or("--needs needs the name of a ledger job")?.clone());
+                i += 1;
+            }
             "--no-wait" => a.wait = false,
             "--no-window" => a.no_window = true,
             "--learn" => a.learn = true,
@@ -189,6 +205,7 @@ fn run(a: &Args) -> ExitCode {
         }
     }
     let cores_vars: Vec<&str> = a.cores_vars.iter().map(String::as_str).collect();
+    let needs: Vec<&str> = a.needs.iter().map(String::as_str).collect();
     let req = admit::Request {
         name: &a.name,
         max_mb,
@@ -201,6 +218,9 @@ fn run(a: &Args) -> ExitCode {
         wsl_unit: a.wsl_unit.as_deref(),
         cores: a.cores,
         cores_vars: &cores_vars,
+        idle_stop: a.idle_stop,
+        needs: &needs,
+        lease: false,
     };
     loop {
         let job = admit::run(&req, &a.program, |c| {
@@ -222,7 +242,7 @@ fn run(a: &Args) -> ExitCode {
                 return ExitCode::from(REFUSED);
             }
         };
-        if !a.yields && !a.learn {
+        if !a.yields && !a.learn && !a.idle_stop {
             let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
             drop(hold);
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
@@ -281,10 +301,18 @@ fn run(a: &Args) -> ExitCode {
                     }
                 }
             }
-            if !a.yields {
+            if !a.yields && !a.idle_stop {
                 continue;
             }
             if let Some(who) = hold.asked_to_yield() {
+                if a.idle_stop {
+                    // Its owner starts it again when needed: admit never restarts an idle job on its own.
+                    eprintln!("admit: STOPPED WHILE IDLE: {who} waits for the memory {} held doing nothing; start it again when needed", a.name);
+                    stop_tree(pid);
+                    drop(hold);
+                    let _ = waiter.join();
+                    return ExitCode::from(IDLE_STOPPED);
+                }
                 eprintln!("admit: GAVE WAY: {who} matters more and waits for the memory {} holds; it starts again once there is room", a.name);
                 stop_tree(pid);
                 // Windows: closing the job ends the whole tree (KILL_ON_JOB_CLOSE); the waiter then returns.
@@ -349,13 +377,112 @@ fn main() -> ExitCode {
             }
         },
         Some("status") => status(),
+        Some("hold") => hold(&args[1..]),
+        // The lease keeper: a process for the ledger entry to belong to, doing nothing (`hold` starts it).
+        Some("keep-lease") => keep_lease(),
         Some("sentinel") => sentinel::main(&args[1..]),
         Some("jobs") => jobs(&args[1..]),
         _ => {
-            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...] -- <program> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]");
+            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...] -- <program> [args...] [--stops-when-idle] [--needs NAME]...\n       admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]");
             ExitCode::from(USAGE)
         }
     }
+}
+
+/// `admit hold`: registers a lease (`Request::lease`) kept by a child that does nothing, and waits. Asked to give way
+/// (a more important request, or idle with `--stops-when-idle`), it runs ITS release command, then ends the lease.
+/// The release command fails: said, exit 1, the lease ended all the same (the memory may still be held: the next
+/// reading of the machine says it, nothing is assumed).
+fn hold(args: &[String]) -> ExitCode {
+    let mut name = None;
+    let mut mb = None;
+    let mut priority = 0u8;
+    let mut idle_stop = false;
+    let mut i = 0;
+    let release: Vec<String> = loop {
+        match args.get(i).map(String::as_str) {
+            Some("--") => break args[i + 1..].to_vec(),
+            Some("--name") => {
+                name = args.get(i + 1).cloned();
+                i += 1;
+            }
+            Some("--mb") => {
+                mb = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
+                i += 1;
+            }
+            Some("--priority") => {
+                priority = match args.get(i + 1).and_then(|v| v.parse().ok()) {
+                    Some(p) => p,
+                    None => return usage_hold("--priority needs 0 to 255"),
+                };
+                i += 1;
+            }
+            Some("--stops-when-idle") => idle_stop = true,
+            Some(o) => return usage_hold(&format!("unknown option {o}")),
+            None => break Vec::new(),
+        }
+        i += 1;
+    };
+    let (Some(name), Some(mb)) = (name, mb) else { return usage_hold("--name and --mb are required") };
+    if release.is_empty() {
+        return usage_hold("no release command after --");
+    }
+    let Ok(me) = std::env::current_exe() else { return usage_hold("cannot find admit itself") };
+    let req = admit::Request { name: &name, max_mb: mb, priority, yields: true, idle_stop, lease: true, ..Default::default() };
+    let (mut child, hold) = match admit::run(&req, &me, |c| {
+        c.arg("keep-lease");
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    }) {
+        Ok(j) => j.into_parts(),
+        Err(e) => {
+            eprintln!("admit: lease {name} not registered: {e}");
+            return ExitCode::from(REFUSED);
+        }
+    };
+    eprintln!("admit: lease {name} holds {mb} MB");
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            eprintln!("admit: lease {name}: its keeper ended, lease gone");
+            return ExitCode::from(1);
+        }
+        if let Some(who) = hold.asked_to_yield() {
+            eprintln!("admit: lease {name}: {who} needs its {mb} MB, releasing");
+            let code = std::process::Command::new(&release[0]).args(&release[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127);
+            stop_tree(child.id());
+            drop(hold);
+            let _ = child.kill();
+            let _ = child.wait();
+            if code != 0 {
+                eprintln!("admit: lease {name}: release command ended {code}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(WATCH_EVERY);
+    }
+}
+
+/// The keeper does nothing. Windows: it dies with its `admit hold` (the job closes with its last handle,
+/// KILL_ON_JOB_CLOSE). Unix: it ends when its parent is gone (re-parented), so a killed `admit hold` never leaves a
+/// lease held forever.
+fn keep_lease() -> ExitCode {
+    #[cfg(unix)]
+    {
+        let parent = std::os::unix::process::parent_id();
+        while std::os::unix::process::parent_id() == parent {
+            std::thread::sleep(WATCH_EVERY);
+        }
+        ExitCode::SUCCESS
+    }
+    #[cfg(windows)]
+    loop {
+        std::thread::park();
+    }
+}
+
+fn usage_hold(why: &str) -> ExitCode {
+    eprintln!("admit hold: {why}\nusage: admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]");
+    ExitCode::from(USAGE)
 }
 
 fn bad_jobs() -> ExitCode {

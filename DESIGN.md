@@ -112,6 +112,10 @@ The profile is detected (RAM, battery, server), then can be chosen.
 | Key | Values | Role |
 |---|---|---|
 | `reserve-cores` | cores | kept from every job of the door (default 0, section 10) |
+| `idle-window-s`, `idle-busy-pct` | seconds, % of one core | a job under that share over that window is idle (60, 2; section 12) |
+| `idle-stop` | `yes`, `no` | stop idle jobs that accepted it when a request waits (yes; section 12) |
+| `backfill` | `yes`, `no` | a request waiting for memory outside the door holds back no smaller one (yes; section 12) |
+| `wait-report-s` | seconds, 0 = never | a waiting request says what it waits for (60; section 12) |
 | `profile` | the table above | starting values |
 | `reserve-system` | `auto` or MB | the system's share |
 | `goal` | `fastest`, `quiet`, `battery` | what is optimized |
@@ -219,3 +223,23 @@ Not built yet (each one a task, none dropped):
    servers.
 3. Linux without systemd: cgroup v2 written directly (today: said NOT GUARANTEED).
 4. Tests on a disposable session for: processes started before the sentinel, elevated processes, two sessions.
+
+Nested jobs (measured 2026-12-17): Windows runs a job at the LOWEST priority class of its job chain, so a rank-2 job started from inside a rank-1 build runs at BelowNormal. The rank is a weight, never a promotion past the parent; the door test expects the lower of the two classes.
+
+## 12. A wait that is never blind (2026-12-17)
+Paid: a build waited 25 minutes at the door while what held the room did nothing (a VM between two benches, a
+disk image left in a RAM disk), and its claim kept a VM that fitted from starting. Every case below is automatic,
+decided by the kernel's own counts (never a list of programs), and each one has a key to turn it off.
+
+| Attack | Answer | Test |
+|---|---|---|
+| A job holds memory doing nothing (a VM between benches, a model nobody asks) | a job that accepted it (`idle_stop`, `--stops-when-idle`, ledger token `^<p>i`) and used under `idle-busy-pct` of one core over `idle-window-s` (job object accounting, scope `cpu.stat`, WSL unit `cpu.stat` in the same read as its memory) is asked to stop by ANY waiting request, whatever both ranks, idle ones first; its owner starts it again when needed (`admit run` exits 5) | `is_idle`, `yield_plan`, door case 10 |
+| Stopping what the request itself needs | `needs` / `--needs NAME`: never asked for that request | `yield_plan` |
+| Memory held outside any process (a disk image in a RAM disk) | a LEASE (`admit hold --name N --mb M [--stops-when-idle] -- <release>`): counted as held, given back by its own release command when asked; the command is the owner's, never read from the shared ledger | door case 11 |
+| A claim nobody can satisfy blocks smaller requests | a request the door's own jobs cannot help (`door_cannot_help`) writes its claim `^<p>o`, counted by no one (backfill) | `a_claim_waiting_only_for_outside_memory_holds_back_no_one` |
+| Two requests waiting on each other's claims | the same: a hopeless claim holds nothing; a claim the door can satisfy is held only against LESS important requests (no cycle by rank) | same |
+| A silent wait | every `wait-report-s`, one line: what is asked, since when, who holds the room | `a_long_wait_says_what_it_waits_for` |
+| A job busy at first then idle | the window restarts at each busy reading: idle means quiet over the LAST window | `is_idle` |
+
+Older readers: `^<p>i` is no rank to them, so the job counts whole and is never asked (the safe direction); a
+`^<p>o` claim is dropped by them (it held nothing anyway).

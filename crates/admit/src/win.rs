@@ -158,6 +158,8 @@ const INFINITE: u32 = u32::MAX;
 const CREATE_SUSPENDED: u32 = 0x4;
 const EXTENDED_LIMIT_CLASS: i32 = 9;
 const PROCESS_ID_LIST_CLASS: i32 = 3;
+/// JobObjectBasicAccountingInformation: TotalUserTime, TotalKernelTime (100 ns units) first.
+const BASIC_ACCOUNTING_CLASS: i32 = 1;
 const LIMIT_JOB_MEMORY: u32 = 0x200;
 /// JOB_OBJECT_LIMIT_PRIORITY_CLASS: every process of the job runs at `BasicLimit::priority` (Microsoft,
 /// JOBOBJECT_BASIC_LIMIT_INFORMATION); the rank's weight, DESIGN.md section 10.
@@ -392,21 +394,21 @@ pub fn alive(pid: u32, start: u64) -> bool {
 /// `admit_decide::parse_wsl_unit`; never a shell. Blocks parsed by file name (`parse_head_blocks`): a missing file
 /// leaves its unit out (counted whole), never shifts a value. Time declared: wsl.exe answers in about 0.2 s, and a
 /// WSL that does not answer is undecidable from here (alive or frozen) ⇒ 5 s, then nothing = all counted whole.
-pub fn wsl_units_used_mb(distro: &str, units: &[&str]) -> Vec<(String, u64)> {
+/// Returns head's whole text (memory AND processor files of every unit, one start): the caller parses it.
+pub fn wsl_head(distro: &str, files: &[String]) -> String {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let files: Vec<String> = units.iter().map(|u| admit_decide::wsl_unit_cgroup_file(u)).collect();
     let Ok(mut child) = Command::new("wsl.exe")
         .args(["-d", distro, "-u", "root", "-e", "head", "-v", "-n", "1"])
-        .args(&files)
+        .args(files)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     else {
-        return Vec::new();
+        return String::new();
     };
-    let Some(mut out) = child.stdout.take() else { return Vec::new() };
+    let Some(mut out) = child.stdout.take() else { return String::new() };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut s = String::new();
@@ -418,12 +420,28 @@ pub fn wsl_units_used_mb(distro: &str, units: &[&str]) -> Vec<(String, u64)> {
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Vec::new();
+            return String::new();
         }
     };
     // A missing file makes head exit non-zero while the others are printed: the blocks decide, not the code.
     let _ = child.wait();
-    admit_decide::parse_head_blocks(&text)
+    text
+}
+
+/// A ledger job's processor time (user + kernel, every process it ever held), ms: the kernel's own count of the
+/// job object (`key` = its name). Never a name list, never a sampled guess. Unreadable = `None` (never idle).
+pub fn job_cpu_ms(_pid: u32, key: Option<&str>) -> Option<u64> {
+    let name = wide(OsStr::new(key?));
+    // SAFETY: handle owned; the accounting block is a local buffer of the size given (48 bytes, 6 x i64).
+    let job = Owned::new(unsafe { OpenJobObjectW(JOB_QUERY, 0, name.as_ptr()) })?;
+    let mut info = [0i64; 6];
+    let mut ret = 0u32;
+    let ok = unsafe { QueryInformationJobObject(job.0, BASIC_ACCOUNTING_CLASS, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as u32, &mut ret) } != 0;
+    if !ok {
+        return None;
+    }
+    let ticks = u64::try_from(info[0]).ok()?.saturating_add(u64::try_from(info[1]).ok()?);
+    Some(ticks / 10_000)
 }
 
 /// What a ledger job holds: the private commit of every process in its job object (`key` = its name).

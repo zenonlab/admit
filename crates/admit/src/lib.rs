@@ -103,6 +103,17 @@ pub struct Request<'a> {
     /// (`CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`): the caller names them, admit knows none. Empty = `ADMIT_CORES` only.
     /// A name with `=` or NUL is refused before anything starts.
     pub cores_vars: &'a [&'a str],
+    /// `true` (DESIGN.md section 12): when measured IDLE (`idle-window-s`, `idle-busy-pct`), any waiting request may
+    /// ask it to stop, whatever the ranks, unless that request `needs` it. Its owner starts it again the day it
+    /// is needed (a VM between benches, a model nobody asks). The caller MUST watch `Hold::asked_to_yield` as for
+    /// `yields`. Off for the machine: `idle-stop no`.
+    pub idle_stop: bool,
+    /// Names of ledger jobs this request NEEDS (its VM, its disk lease): never asked to stop for it.
+    pub needs: &'a [&'a str],
+    /// `true`: a LEASE. `max_mb` is memory ALREADY held outside any process (a disk image in a RAM disk), so it is
+    /// registered without waiting for room (it is already out of « memory left »), counted as held, and freed
+    /// when the owner, asked to give way, releases it (`admit hold`).
+    pub lease: bool,
 }
 
 /// Every field at its safe value, so a caller writes `Request { name, max_mb, ..Default::default() }` and a field
@@ -110,7 +121,7 @@ pub struct Request<'a> {
 /// (the fleet's heavy-door gate refuses `wait: false`). `name` and `max_mb` are always the caller's to set.
 impl Default for Request<'_> {
     fn default() -> Self {
-        Request { name: "", max_mb: 0, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false, wsl_unit: None, cores: None, cores_vars: &[] }
+        Request { name: "", max_mb: 0, min_mb: None, wait: true, windows_creation_flags: 0, beside_mb: 0, priority: 0, yields: false, wsl_unit: None, cores: None, cores_vars: &[], idle_stop: false, needs: &[], lease: false }
     }
 }
 
@@ -175,6 +186,7 @@ impl Drop for Hold {
         let _ = fs::remove_file(&self.entry);
         let _ = fs::remove_file(yield_mark(&self.entry));
         let _ = fs::remove_file(wsl_mark(&self.entry));
+        let _ = fs::remove_file(lease_mark(&self.entry));
     }
 }
 
@@ -182,6 +194,12 @@ impl Drop for Hold {
 /// built before it skips it (its name is no ledger name) and counts the job whole, as before: never a misread.
 fn wsl_mark(entry: &Path) -> PathBuf {
     entry.with_extension("wsl")
+}
+
+/// `<entry>.lease`: the MB a lease holds outside any process (`Request::lease`). Written after the entry: a reader
+/// in between counts the keeper as a plain job of `max_mb` (counted whole: the safe direction).
+fn lease_mark(entry: &Path) -> PathBuf {
+    entry.with_extension("lease")
 }
 
 /// The file through which a waiting job asks a running one to give way: `<entry>.yield`, holding the asker's
@@ -434,7 +452,7 @@ pub fn ledger_identity() -> String {
 
 /// Everything that may still grow right now: running jobs of the ledger and reserved processes present.
 pub fn holders(settings: &Settings) -> Vec<Held> {
-    held_from(&live_entries(&ledger_dir()), settings)
+    held_from(&live_entries(&ledger_dir()), settings).0
 }
 
 /// A running job of the ledger, for a human or a tool asking what is still held.
@@ -505,22 +523,43 @@ pub fn enforce_yield(grace_s: u64) -> usize {
 }
 
 /// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
-fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> Vec<Held> {
+/// What every ledger job holds (in `entries` order, then the reserves), and each ledger job's processor time in ms
+/// (`None` = unreadable: never called idle). The WSL units' memory AND processor time come from the SAME read.
+fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> (Vec<Held>, Vec<Option<u64>>) {
     let mut held = Vec::new();
+    let mut cpu = Vec::new();
     // Jobs whose memory lives in a WSL unit: ALL read first, ONE wsl.exe per distribution (admit_decide::wsl_reads).
     let marks: Vec<Option<String>> = entries.iter().map(|(path, _, _)| fs::read_to_string(wsl_mark(path)).ok()).collect();
     let units: Vec<Option<(&str, &str)>> = marks.iter().map(|m| m.as_deref().and_then(admit_decide::parse_wsl_unit)).collect();
     let wanted: Vec<(&str, &str)> = units.iter().flatten().copied().collect();
     let mut measured: Vec<((String, String), u64)> = Vec::new();
+    let mut measured_cpu: Vec<((String, String), u64)> = Vec::new();
     for (distro, us) in admit_decide::wsl_reads(&wanted) {
-        for (file, mb) in os::wsl_units_used_mb(distro, &us) {
+        let files: Vec<String> = us.iter().flat_map(|u| [admit_decide::wsl_unit_cgroup_file(u), admit_decide::wsl_unit_cpu_file(u)]).collect();
+        let text = os::wsl_head(distro, &files);
+        for (file, mb) in admit_decide::parse_head_blocks(&text) {
             if let Some(u) = us.iter().find(|u| admit_decide::wsl_unit_cgroup_file(u) == file) {
                 measured.push(((distro.to_string(), u.to_string()), mb));
             }
         }
+        for (file, ms) in admit_decide::parse_cpu_blocks(&text) {
+            if let Some(u) = us.iter().find(|u| admit_decide::wsl_unit_cpu_file(u) == file) {
+                measured_cpu.push(((distro.to_string(), u.to_string()), ms));
+            }
+        }
     }
-    for ((_, pid, entry), unit) in entries.iter().zip(&units) {
+    for ((path, pid, entry), unit) in entries.iter().zip(&units) {
         let pid = *pid;
+        cpu.push(match unit {
+            Some((d, u)) => measured_cpu.iter().find(|((md, mu), _)| md == d && mu == u).map(|(_, ms)| *ms),
+            None => os::job_cpu_ms(pid, entry.key.as_deref()),
+        });
+        // A lease holds memory outside any process: all of it already used (out of « memory left »), all of it
+        // given back when released.
+        if let Some(mb) = fs::read_to_string(lease_mark(path)).ok().as_deref().and_then(admit_decide::parse_lease) {
+            held.push(Held { name: format!("{} (lease, pid {pid})", entry.name), max_mb: mb, used_mb: Some(mb) });
+            continue;
+        }
         // Its beside part is held whole: nothing tells how much of it the job already wrote.
         // A job whose memory lives in a WSL unit: that unit's cgroup memory (unreadable = None = counted whole).
         let used = match unit {
@@ -538,7 +577,7 @@ fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Setting
         let total: Option<u64> = used.iter().try_fold(0u64, |a, u| u.map(|v| a + v));
         held.push(Held { name: name.clone(), max_mb: *cap, used_mb: total });
     }
-    held
+    (held, cpu)
 }
 
 /// Would a job of `max_mb` start now? (No lock taken: an answer for a human, never a promise.)
@@ -593,6 +632,11 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let one_at_a_time = settings.policy_for(machine_memory().map(|m| m.0), has_battery(), has_desktop()).is_some_and(|p| p.one_heavy_at_a_time);
     // Running jobs this request asked to give way (their marks are withdrawn if it starts without them).
     let mut asked: Vec<PathBuf> = Vec::new();
+    // Idle measurement (DESIGN.md section 12): each opted-in job's first sample of this window (unix ms, cpu ms).
+    let mut samples: std::collections::HashMap<PathBuf, (u64, u64)> = std::collections::HashMap::new();
+    let began = std::time::Instant::now();
+    let mut reported = std::time::Instant::now();
+    let mut claim_outside = false;
     loop {
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
         if let Some(bad) = req.cores_vars.iter().find(|v| v.is_empty() || v.contains(['=', '\0'])) {
@@ -634,7 +678,8 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
             }
         };
-        let mut held = held_from(&entries, &settings);
+        let (mut held, cpu) = held_from(&entries, &settings);
+        let door_held: Vec<Held> = held[..entries.len().min(held.len())].to_vec();
         // The room more important waiting requests were promised is held too: a job that gave way, or a
         // newcomer, never takes it first.
         let above = admit_decide::claims_above(req.priority, &live_claims(&dir, claim.0.as_deref()));
@@ -653,7 +698,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(room, &held, settings.floor_mb, min, req.max_mb));
         let sized = Request { max_mb: want, cores: given.map(|n| (n, n)), ..req.clone() };
         let req = &sized;
-        match admit_decide::admit(left, &held, settings.floor_mb, req.max_mb.saturating_add(req.beside_mb)) {
+        // A lease asks no room: its memory is already out of « memory left » (only registered, under the lock).
+        let asks = if req.lease { 0 } else { req.max_mb.saturating_add(req.beside_mb) };
+        match admit_decide::admit(left, &held, settings.floor_mb, asks) {
             Ok(()) => {
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);
@@ -661,7 +708,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
-                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields }, if nested.is_some() { None } else { given }, req.name);
+                let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields || req.idle_stop, idle_stop: req.idle_stop }, if nested.is_some() { None } else { given }, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
                 if let Err(e) = write_entry(&entry, &line) {
                     drop(kernel);
@@ -672,6 +719,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     // Plain write (never write_entry: its `.tmp` would share a name with the entry's). A torn read
                     // fails to parse = counted whole, the safe direction.
                     let _ = fs::write(wsl_mark(&entry), u);
+                }
+                if req.lease {
+                    let _ = fs::write(lease_mark(&entry), req.max_mb.to_string());
                 }
                 // Room came without them: the jobs still asked keep running.
                 for m in asked.iter().map(|e| yield_mark(e)) {
@@ -685,21 +735,46 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
             Err(refusal) => {
                 let waitable: Vec<u32> = entries.iter().map(|(_, pid, _)| *pid).collect();
                 let machine = os::machine_memory().map(|(ram, swap, _)| ram.saturating_add(swap));
-                let next = admit_decide::next(req.wait, waitable.len(), claimed, left, machine, settings.floor_mb, req.max_mb.saturating_add(req.beside_mb));
+                let next = admit_decide::next(req.wait, waitable.len(), claimed, left, machine, settings.floor_mb, asks);
                 if next == admit_decide::Next::Refuse {
                     return Err(refused(refusal));
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
                 // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
+                // Idle: measured by the kernel's processor time over `idle-window-s`, for jobs that accepted it only
+                // (DESIGN.md section 12). `next_look` = when an undecided one can be decided (the wait wakes then).
+                let now = unix_ms();
+                let window_ms = settings.idle_window_s.saturating_mul(1000);
+                let mut next_look: Option<u64> = None;
+                let mut idle_now = vec![false; entries.len()];
+                for (i, (path, _, e)) in entries.iter().enumerate() {
+                    let Some(c) = (settings.idle_stop && e.rank.idle_stop).then(|| cpu.get(i).copied().flatten()).flatten() else { continue };
+                    let first = *samples.entry(path.clone()).or_insert((now, c));
+                    match admit_decide::is_idle(first, (now, c), window_ms, settings.idle_busy_pct) {
+                        Some(true) => idle_now[i] = true,
+                        // Busy over this window, or a time that went back: a new window starts now.
+                        Some(false) => {
+                            samples.insert(path.clone(), (now, c));
+                            next_look = Some(next_look.map_or(window_ms, |n| n.min(window_ms)));
+                        }
+                        None => {
+                            if c < first.1 {
+                                samples.insert(path.clone(), (now, c));
+                            }
+                            let rest = (first.0 + window_ms).saturating_sub(now).max(1);
+                            next_look = Some(next_look.map_or(rest, |n| n.min(rest)));
+                        }
+                    }
+                }
                 let candidates: Vec<admit_decide::Candidate> = entries
                     .iter()
                     .enumerate()
                     .filter_map(|(i, (path, _, e))| {
                         let born = path.file_name()?.to_str().and_then(admit_decide::parse_ledger_name)?.1;
-                        Some(admit_decide::Candidate { held: i, rank: e.rank, born })
+                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: idle_now[i], needed: req.needs.contains(&e.name.as_str()) })
                     })
                     .collect();
-                let want = req.max_mb.saturating_add(req.beside_mb);
+                let want = asks;
                 if let Some(plan) = admit_decide::yield_plan(left, &held, settings.floor_mb, want, req.priority, &candidates) {
                     for i in plan {
                         let entry = &entries[i].0;
@@ -710,14 +785,24 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                         }
                     }
                 }
-                if claim.0.is_none() {
-                    let p = dir.join(format!("{}.{}.want", me(), CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-                    write_entry(&p, &admit_decide::claim_line(want, req.priority, req.name)).map_err(|e| Error::Os(format!("claim {}: {e}", p.display())))?;
+                // BACKFILL (DESIGN.md section 12): waiting only for memory OUTSIDE the door, this claim holds back no
+                // smaller request that fits now. Rewritten only when that changes (every write wakes every waiter).
+                let outside_only = settings.backfill && admit_decide::door_cannot_help(left, &door_held, settings.floor_mb, want);
+                if claim.0.is_none() || outside_only != claim_outside {
+                    let p = claim.0.clone().unwrap_or_else(|| dir.join(format!("{}.{}.want", me(), CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
+                    write_entry(&p, &admit_decide::claim_line(want, req.priority, req.name, outside_only)).map_err(|e| Error::Os(format!("claim {}: {e}", p.display())))?;
                     claim.0 = Some(p);
+                    claim_outside = outside_only;
+                }
+                // Never a silent wait: every `wait-report-s`, what it waits for and who holds the room.
+                let every = std::time::Duration::from_secs(settings.wait_report_s);
+                if settings.wait_report_s > 0 && reported.elapsed() >= every && began.elapsed() >= every {
+                    eprintln!("{}", admit_decide::waiting_report(req.name, want, began.elapsed().as_secs(), &refusal));
+                    reported = std::time::Instant::now();
                 }
                 // 🛑 Watched BEFORE the lock is dropped: a claim removed in between is still seen, never missed.
                 let watch = os::LedgerWatch::new(&dir);
-                let outside = next == admit_decide::Next::WaitForMemory;
+                let outside = next == admit_decide::Next::WaitForMemory || outside_only;
                 if watch.is_none() && waitable.is_empty() && !outside {
                     return Err(refused(refusal));
                 }
@@ -726,7 +811,15 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 // Any end re-decides (the kernel wakes us): an asked job, any other that freed room, or a ledger
                 // change (a claim gone: the more important request started or gave up). Held OUTSIDE the door:
                 // also re-decided every OUTSIDE_RECHECK (see there: no kernel says "N MB came back").
-                let recheck = outside.then_some(OUTSIDE_RECHECK);
+                let mut recheck = outside.then_some(OUTSIDE_RECHECK);
+                // An idle job not yet decided, or the next report: woken then too (declared, DESIGN.md section 12).
+                let mut also = |d: std::time::Duration| recheck = Some(recheck.map_or(d, |r| r.min(d)));
+                if let Some(ms) = next_look {
+                    also(std::time::Duration::from_millis(ms));
+                }
+                if settings.wait_report_s > 0 {
+                    also(every.saturating_sub(reported.elapsed()).max(std::time::Duration::from_secs(1)));
+                }
                 os::wait_any_exit(&waitable, watch.as_ref(), recheck).map_err(|e| Error::Os(format!("waiting for room: {e}")))?;
             }
         }

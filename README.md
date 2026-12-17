@@ -67,7 +67,8 @@ once its process is gone) and one machine lock held only while deciding (millise
 Shell, PowerShell or a VM launcher use the SAME door through the `admit` binary (crate `admit-cli`):
 
 ```
-admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit D/U] -- <program> [args...]
+admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit D/U] [--stops-when-idle] [--needs NAME]... -- <program> [args...]
+admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]
 admit status
 admit jobs [--below P]
 ```
@@ -147,10 +148,23 @@ names. Absent: a 3072 MB floor and no reserve.
     reserve vmmemWSL 10240        # a process that grows outside admit up to a cap the kernel enforces
     reserve RamDyn.exe 12288      # (a VM capped by its hypervisor, a RAM disk capped by its size)
     reserve-cores 2               # cores never given to a job of the door (default 0)
+    idle-window-s 60              # a job quiet this long ...
+    idle-busy-pct 2               # ... under this share of one core is idle (DESIGN.md section 12)
+    idle-stop yes                 # idle jobs that accepted it are stopped when a request waits (no = never)
+    backfill yes                  # a request waiting for memory outside the door holds back no smaller one
+    wait-report-s 60              # a waiting request says what it waits for (0 = never)
 
 A reserved process counts its cap minus what it already holds (Windows: a process no handle opens, such as a
 VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` / `learn-first-mb` / `reserve-cores` or a
 bad number is refused by name, never defaulted.
+
+## Idle jobs, leases, backfill: a wait that is never blind
+A job started with `--stops-when-idle` (`Request::idle_stop`) that used under `idle-busy-pct` of one core over
+`idle-window-s` (the kernel's processor time of its job object or scope) is asked to stop by any waiting
+request, unless that request `--needs` it; `admit run` then exits 5 and the owner starts it again when needed.
+`admit hold` registers a lease: memory held outside any process, counted as held, released by its own command
+when asked. A request only memory outside the door can satisfy holds back no smaller one (`backfill`). A wait
+reports itself every `wait-report-s`. Every automation has its key; DESIGN.md section 12.
 
 ## What it does not cover
 Programs that do not call `admit` and have no reserve line (a browser, a game) are covered by the floor
