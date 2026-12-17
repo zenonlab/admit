@@ -189,11 +189,19 @@ impl Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.entry);
-        let _ = fs::remove_file(yield_mark(&self.entry));
-        let _ = fs::remove_file(wsl_mark(&self.entry));
-        let _ = fs::remove_file(lease_mark(&self.entry));
-        let _ = fs::remove_file(needs_mark(&self.entry));
+        remove_entry(&self.entry);
+    }
+}
+
+/// The files beside a ledger entry (`<entry>.<mark>`): each dies WITH its entry, whoever removes it.
+const MARKS: [&str; 4] = ["yield", "wsl", "lease", "needs"];
+
+/// Removes an entry and every mark beside it. 🛑 The ONE way an entry goes (its Hold's end, a dead process): a
+/// mark left behind outlives its job (2026-12-17: a `.lease` stayed after its entry was removed).
+fn remove_entry(entry: &Path) {
+    let _ = fs::remove_file(entry);
+    for m in MARKS {
+        let _ = fs::remove_file(entry.with_extension(m));
     }
 }
 
@@ -888,8 +896,9 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
     for e in rd.flatten() {
         let path = e.path();
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else { continue };
-        // A wsl mark left by a dead job whose entry an older reader removed: removed with it.
-        if file.ends_with(".wsl") && !path.with_extension("").exists() {
+        // A mark left by a dead job whose entry an older reader removed (it knew fewer marks): removed with it.
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if MARKS.contains(&ext) && !path.with_extension("").exists() {
             let _ = fs::remove_file(&path);
             continue;
         }
@@ -897,14 +906,52 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
         let entry = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_ledger_line(&t));
         match entry {
             Some(entry) if os::alive(pid, start) => out.push((path, pid, entry)),
-            _ => {
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(wsl_mark(&path));
-            }
+            _ => remove_entry(&path),
         }
     }
     out.sort_by_key(|(_, pid, _)| *pid);
     out
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    fn folder(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("admit-marks-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn every_mark_dies_with_its_entry_and_an_orphan_mark_is_swept() {
+        let d = folder("die");
+        let entry = d.join("4000000000-1");
+        fs::write(&entry, "x").unwrap();
+        for m in [yield_mark(&entry), wsl_mark(&entry), lease_mark(&entry), needs_mark(&entry)] {
+            fs::write(m, "x").unwrap();
+        }
+        remove_entry(&entry);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "a mark outlived its entry");
+        // 2026-12-17: a `.lease` left alone by a reader that knew only `.wsl`; the next reader sweeps every kind.
+        for m in MARKS {
+            fs::write(d.join(format!("4000000000-2.{m}")), "x").unwrap();
+        }
+        assert!(live_entries(&d).is_empty());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "an orphan mark stayed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The OS's process list gives the same start as opening the process: the one a refused reader trusts.
+    #[cfg(windows)]
+    #[test]
+    fn the_process_list_reads_the_same_start_as_opening() {
+        let me = std::process::id();
+        assert!(os::listed_start(me).is_some());
+        assert_eq!(os::listed_start(me), os::start_time(me));
+        assert_eq!(os::listed_start(u32::MAX - 3), None);
+    }
 }
 
 #[cfg(test)]

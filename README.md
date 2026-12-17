@@ -173,3 +173,7 @@ only. On macOS the addition holds at start but no per-job ceiling exists for a u
 ## Tests
 `cargo test` runs the pure decisions and, on the real OS, a refusal, a holder counted by the next door,
 waiting that ends when the holder exits, and a job stopped by its ceiling while one under it finishes.
+The `door` test never hangs in silence: past 120 s it names the numbered case it is in and the ledger, then
+ends red. The root + systemd ceiling job of the CI (`linux-ceiling`) can be replayed from a Windows machine:
+`forge --conf forge-linux.conf build --tests -q -p admit` builds inside the Linux distribution (target in
+memory), then the `door` binary runs as root with `ADMIT_REQUIRE_CEILING=1`.

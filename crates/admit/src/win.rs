@@ -112,6 +112,7 @@ unsafe extern "system" {
     fn K32GetProcessMemoryInfo(p: HANDLE, c: *mut MemoryCounters, cb: u32) -> i32;
     fn GetProcessTimes(p: HANDLE, creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn GetExitCodeProcess(p: HANDLE, code: *mut u32) -> i32;
+    fn GetLastError() -> u32;
     fn CloseHandle(h: HANDLE) -> i32;
     fn CreateMutexW(attr: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
@@ -152,6 +153,7 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const JOB_QUERY: u32 = 0x0004;
 const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const STILL_ACTIVE: u32 = 259;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_ABANDONED: u32 = 0x80;
 const INFINITE: u32 = u32::MAX;
@@ -382,20 +384,89 @@ fn process_private_mb(pid: u32) -> Option<u64> {
     (unsafe { K32GetProcessMemoryInfo(h.0, &mut c, c.cb) } != 0).then(|| c.private as u64 / MB)
 }
 
-/// Creation time (100 ns since 1601) of a live process: with the pid, its identity.
+/// Creation time (100 ns since 1601) of a live process: with the pid, its identity. A process REFUSED to this
+/// reader (the admin door's, elevated under another logon) is read in the OS's process list instead.
 pub fn start_time(pid: u32) -> Option<u64> {
-    // SAFETY: handle owned; the four times are locals.
-    let h = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) })?;
-    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
-    (unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) } != 0).then_some(c)
+    match open_limited(pid) {
+        Ok(h) => times_of(&h),
+        Err(true) => listed_start(pid),
+        Err(false) => None,
+    }
 }
 
 pub fn alive(pid: u32, start: u64) -> bool {
-    // SAFETY: handle owned; the exit code is a local.
-    let Some(h) = Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) }) else { return false };
-    let mut code = 0u32;
-    let running = unsafe { GetExitCodeProcess(h.0, &mut code) } != 0 && code == STILL_ACTIVE;
-    running && start_time(pid) == Some(start)
+    let opened = match open_limited(pid) {
+        Ok(h) => {
+            let mut code = 0u32;
+            // SAFETY: handle owned; the exit code is a local.
+            let running = unsafe { GetExitCodeProcess(h.0, &mut code) } != 0 && code == STILL_ACTIVE;
+            if running { admit_decide::Opened::Running(times_of(&h)) } else { admit_decide::Opened::Exited }
+        }
+        Err(true) => admit_decide::Opened::Denied,
+        Err(false) => admit_decide::Opened::Gone,
+    };
+    let listed = (opened == admit_decide::Opened::Denied).then(|| listed_start(pid)).flatten();
+    admit_decide::same_process(opened, listed, start)
+}
+
+/// OpenProcess for the limited query; `Err(true)` = the process is there but refused to this reader
+/// (ERROR_ACCESS_DENIED), `Err(false)` = not there (or any other failure).
+fn open_limited(pid: u32) -> Result<Owned, bool> {
+    // SAFETY: plain call; the handle is owned at once.
+    Owned::new(unsafe { OpenProcess(QUERY_LIMITED, 0, pid) }).ok_or_else(|| unsafe { GetLastError() } == ERROR_ACCESS_DENIED)
+}
+
+fn times_of(h: &Owned) -> Option<u64> {
+    let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    // SAFETY: handle owned; the four times are locals.
+    (unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) } != 0).then_some(c)
+}
+
+/// The creation time of `pid` read WITHOUT opening it: the OS's process list (NtQuerySystemInformation, class 5
+/// SystemProcessInformation), the one source that names every process to every reader (Task Manager's). None =
+/// the list unreadable or the pid not in it. Read only for a process REFUSED to this reader.
+pub fn listed_start(pid: u32) -> Option<u64> {
+    const PROCESS_LIST: u32 = 5;
+    const LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    // Record layout (winternl.h SYSTEM_PROCESS_INFORMATION): next offset u32 at 0, CreateTime at 32, ImageName
+    // (UNICODE_STRING: 2 u16 + a pointer) at 56, BasePriority (i32) after it, UniqueProcessId (a HANDLE) aligned.
+    let p = std::mem::size_of::<usize>();
+    let id_at = (56 + 2 * p + 4).div_ceil(p) * p;
+    let mut len = 1u32 << 20;
+    for _ in 0..4 {
+        let mut buf = vec![0u64; len as usize / 8];
+        let mut ret = 0u32;
+        // SAFETY: the buffer is a local of the length given; the OS writes at most that.
+        let status = unsafe { NtQuerySystemInformation(PROCESS_LIST, buf.as_mut_ptr().cast(), len, &mut ret) };
+        if status == LENGTH_MISMATCH {
+            len = ret.max(len).saturating_add(1 << 16);
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        // SAFETY: the OS filled `ret` bytes of the buffer with records; read as bytes, each field bound-checked.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), (ret as usize).min(buf.len() * 8)) };
+        let field = |at: usize, n: usize| bytes.get(at..at + n).map(|b| b.iter().rev().fold(0u64, |v, x| (v << 8) | u64::from(*x)));
+        let mut at = 0usize;
+        loop {
+            let id = field(at + id_at, p)?;
+            if id == u64::from(pid) {
+                return field(at + 32, 8);
+            }
+            let next = field(at, 4)? as usize;
+            if next == 0 {
+                return None;
+            }
+            at += next;
+        }
+    }
+    None
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
 }
 
 /// The memory of systemd units of ONE WSL distribution (`Request::wsl_unit`): each cgroup's `memory.current`, all

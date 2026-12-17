@@ -505,6 +505,29 @@ pub fn ancestors(me: u32, parent_of: &dyn Fn(u32) -> Option<u32>, start_of: &dyn
     out
 }
 
+/// What opening a ledger process said (`os::alive`): running with its start (None = times unreadable), ended, not
+/// there at all, or there but REFUSED to this reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    Running(Option<u64>),
+    Exited,
+    Gone,
+    Denied,
+}
+
+/// Whether a ledger entry's process (`pid`-`start`) still lives. 🛑 REFUSED is not DEAD (2026-12-17): a process
+/// the admin door started (Task Scheduler S4U, elevated) cannot be opened by a plain reader; read as dead, its
+/// entry was REMOVED by the next build's door, and the fake PC disk's 5.5 GB lease stopped being counted. Refused
+/// ⇒ the start read WITHOUT opening (`listed`: the OS's process list) decides; unreadable too ⇒ alive (counted:
+/// the safe direction for a memory door, never a silent removal).
+pub fn same_process(opened: Opened, listed: Option<u64>, start: u64) -> bool {
+    match opened {
+        Opened::Running(s) => s == Some(start),
+        Opened::Exited | Opened::Gone => false,
+        Opened::Denied => listed.is_none_or(|l| l == start),
+    }
+}
+
 /// Whether a waiting request (re)writes its claim: none written yet, or its « outside only » mark changed.
 /// 🛑 Never at every turn: each write wakes every waiter (two waiters would wake each other forever).
 pub fn claim_rewrite(written: Option<bool>, outside_only: bool) -> bool {
@@ -908,6 +931,27 @@ mod fit_tests {
         assert_eq!(fit(Some(10_000), &h, 3_072, 4_929, 9_000), 4_929);
         assert!(admit(Some(10_000), &h, 3_072, fit(Some(10_000), &h, 3_072, 4_929, 9_000)).is_err());
         assert_eq!(fit(None, &h, 3_072, 1_024, 8_000), 1_024);
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn a_process_refused_to_this_reader_is_not_dead() {
+        // Opened: its own start decides, the list is never asked.
+        assert!(same_process(Opened::Running(Some(7)), None, 7));
+        assert!(!same_process(Opened::Running(Some(8)), Some(7), 7));
+        assert!(!same_process(Opened::Running(None), Some(7), 7));
+        // Ended or not there: dead, whatever the list says.
+        assert!(!same_process(Opened::Exited, Some(7), 7));
+        assert!(!same_process(Opened::Gone, Some(7), 7));
+        // Refused (2026-12-17, the admin door's lease): the list's start decides; another start = the pid reused.
+        assert!(same_process(Opened::Denied, Some(7), 7));
+        assert!(!same_process(Opened::Denied, Some(8), 7));
+        // Refused and the list unreadable: counted, never removed in silence.
+        assert!(same_process(Opened::Denied, None, 7));
     }
 }
 

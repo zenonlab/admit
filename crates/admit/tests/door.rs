@@ -122,6 +122,27 @@ fn req(name: &str, max_mb: u64, wait: bool) -> admit::Request<'_> {
     admit::Request { name, max_mb, wait, ..Default::default() }
 }
 
+/// The case the door test is in, read by its watchdog.
+static CASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn case(n: u32) {
+    CASE.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A door test NEVER hangs in silence: past `WATCHDOG` it names the case it is in and the ledger, then ends red.
+/// 2026-12-17: the root + ceiling CI job sat 10 minutes in this test and was cancelled, case unknown; the same
+/// test passes in 8 s on a 12-core machine. DECLARED time (undecidable: a waiting request and a stuck one look
+/// alike from outside); 120 s = 14 times the measured run, under the job's 10-minute limit.
+const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(120);
+fn watchdog(ledger: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        std::thread::sleep(WATCHDOG);
+        let entries: Vec<String> = std::fs::read_dir(&ledger).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        // 🛑 Written to the stream itself: eprintln! is captured by the test harness and lost at exit.
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("door test HUNG in case {} after {WATCHDOG:?}; ledger: {entries:?}\n", CASE.load(std::sync::atomic::Ordering::Relaxed)).as_bytes());
+        std::process::exit(101);
+    });
+}
+
 #[test]
 fn door() {
     let base = std::env::temp_dir().join(format!("admit-test-{}", std::process::id()));
@@ -137,6 +158,7 @@ fn door() {
         // Tests decide at the door: a forge that runs them inside a door job hands down ADMIT_CORES (nested).
         std::env::remove_var(admit::CORES_VAR);
     }
+    watchdog(base.join("ledger"));
     let me = std::env::current_exe().unwrap();
     // The default a caller extends is the SAFE one: a heavy job waits, declares no cores, asks no WSL unit.
     let d = admit::Request::default();
@@ -144,6 +166,7 @@ fn door() {
     let left = admit::memory_left_mb().expect("memory left readable on every supported OS");
     assert!(left > 2_500, "test needs 2.5 GB free, has {left} MB");
 
+    case(1);
     // 1. Refusal by addition: asking more than the machine has.
     match admit::run(&req("too big", left + 1_000_000, false), &me, child("eat:1")) {
         Err(admit::Error::Refused(r)) => assert!(r.to_string().contains("asked"), "{r}"),
@@ -151,6 +174,7 @@ fn door() {
         Ok(_) => panic!("a job bigger than the machine started"),
     }
 
+    case(2);
     // 2. A running job is counted by the next door (its whole ceiling minus its use).
     let mut holder = admit::run(&req("holder", 2_000, false), &me, |c| {
         child("hold")(c);
@@ -206,6 +230,7 @@ fn door() {
         Ok(_) => panic!("a job started although the holder's ceiling did not fit beside it"),
     }
 
+    case(3);
     // 3. Waiting ends when the holder exits; the same job is then admitted.
     let stdin = holder.child().stdin.take().unwrap();
     let t = std::thread::spawn(move || {
@@ -217,6 +242,7 @@ fn door() {
     drop(holder);
     assert!(t.join().unwrap());
 
+    case(4);
     // 4. The kernel ceiling: over it the job is stopped, under it the job ends well.
     let mut over = admit::run(&req("over", 64, false), &me, child("eat:400")).expect("admitted");
     let enforced = over.ceiling_enforced();
@@ -232,6 +258,7 @@ fn door() {
     let mut under = admit::run(&admit::Request { min_mb: Some(500), ..req("under", 1_200, false) }, &me, child("eat:400")).expect("admitted");
     assert_eq!(under.hold().max_mb(), 1_200, "fit gave less than the room allows");
     assert!(under.wait().unwrap().success(), "a job under its ceiling failed");
+    case(5);
     // 5. The peak, as the kernel counts it: Windows keeps it after the exit (Linux only while the job runs),
     //    the REFUSED try included (measured 06/12/2026: eat 300 under 64 => peak 301): peak > ceiling = it hit it.
     if cfg!(windows) {
@@ -242,6 +269,7 @@ fn door() {
     drop(over);
     drop(under);
 
+    case(6);
     // 6. The relay: a build that yields (priority 1) holds room a more important job (priority 2) needs. The
     //    newcomer asks it to give way, holds its claim against a less important sneak, starts once the build
     //    stopped, and the build starts again by itself after it (its owner restarts it with `wait`).
@@ -283,6 +311,7 @@ fn door() {
     assert!(sneak.contains("ai answer (waiting, priority 2)"), "a less important newcomer took the room promised to a waiting job: {sneak}");
     assert!(again, "the build that gave way did not end well after starting again");
 
+    case(7);
     // 7. A more important request's CLAIM alone, no job running: a waiting request waits for that claim to go
     //    (the important one started or gave up), never refused at once. 08/12/2026: refused on the macOS CI,
     //    because only job ends woke a waiter. The ledger change wakes it (kernel watch), never a timer.
@@ -310,6 +339,7 @@ fn door() {
         Err(e) => panic!("a request behind a claim alone was not kept waiting: {e}"),
     }
 
+    case(8);
     // 8. CORES through the same door (DESIGN.md section 10): a build holding every usable core makes another build
     //    wait (refused here: no wait), never the human's job, which gets what it asked and reads it in ADMIT_CORES;
     //    a minimum above the machine is refused by name; the ledger says each job's cores.
@@ -368,11 +398,13 @@ fn door() {
         other => panic!("the waiting build never woke at the holder's death: {other:?}"),
     }
     drop(holder);
+    case(9);
     // 9. Nested: a build started from INSIDE a door job holding every core gets its parent's cores at once (it would
     //    otherwise wait for its own parent: forever), and its ledger line counts no core a second time.
     let mut parent = admit::run(&cores("parent build", 1, usable, usable), &me, child("nest")).expect("parent admitted");
     assert!(parent.wait().unwrap().success(), "the nested build waited, was refused, or was counted twice");
 
+    case(10);
     // 10. IDLE (DESIGN.md section 12): a rank-2 job doing nothing that accepted it is asked to stop by a rank-0
     //     request that needs its room, once the kernel's processor time showed it quiet over the window; a busy
     //     job of rank 2 would never be. 2026-12-17: a VM idle between benches held a build 25 minutes.
@@ -411,6 +443,7 @@ fn door() {
         assert_eq!(who.as_deref(), Some("background"), "the idle job was never asked to stop (the request waited {waited:?})");
     }
 
+    case(12);
     // 12. NEEDED BY A LIVE JOB (DESIGN.md section 12): an idle job that a RUNNING job needs (its `.needs` mark) is
     //     never asked to stop, whoever waits; its room comes when the needer ends. 2026-12-17: the fake PC's disk
     //     lease, in use by its chain, was asked to go by a build that did not know it.
@@ -452,6 +485,7 @@ fn door() {
         assert_eq!(who, None, "a job a live job needs was asked to stop");
     }
 
+    case(13);
     // 13. LINEAGE: a request from inside a door job never counts that job (nor any ancestor): its memory is already
     //     inside their ceiling. 2026-12-17: a build started by a test under `forge test` waited for its own
     //     grandparent's room, forever.
@@ -460,6 +494,7 @@ fn door() {
     assert!(parent.wait().unwrap().success(), "the nested request counted its own parent (refused)");
     drop(parent);
 
+    case(11);
     // 11. A LEASE: memory held outside any process (a disk image in a RAM disk) is registered without waiting
     //     and counted as held, whole, by every door.
     let lease = admit::run(&admit::Request { lease: true, ..req("disk image", 900, false) }, &me, |c| {
