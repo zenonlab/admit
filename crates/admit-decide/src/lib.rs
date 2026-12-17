@@ -528,6 +528,15 @@ pub fn same_process(opened: Opened, listed: Option<u64>, start: u64) -> bool {
     }
 }
 
+/// Whether a ledger entry's job lives. 🛑 Its LIFE LOCK decides first (2026-12-17): the owner of the entry holds a
+/// kernel lock on the entry file for exactly its Hold's life (`os::hold_entry`; the kernel drops it when the owner
+/// dies, crash included), so a held lock = alive, never guessed. Free or unreadable (an owner built before the lock,
+/// a dead owner, a file this reader cannot open) = the pid's own answer (`pid_alive`, asked only then). Paid: the fake
+/// PC lease's entry went from the ledger every few minutes while its process lived, 5.5 GB held by nobody counted.
+pub fn entry_alive(lock_held: Option<bool>, pid_alive: impl FnOnce() -> bool) -> bool {
+    lock_held == Some(true) || pid_alive()
+}
+
 /// Whether a waiting request (re)writes its claim: none written yet, or its « outside only » mark changed.
 /// 🛑 Never at every turn: each write wakes every waiter (two waiters would wake each other forever).
 pub fn claim_rewrite(written: Option<bool>, outside_only: bool) -> bool {
@@ -952,6 +961,17 @@ mod liveness_tests {
         assert!(!same_process(Opened::Denied, Some(8), 7));
         // Refused and the list unreadable: counted, never removed in silence.
         assert!(same_process(Opened::Denied, None, 7));
+    }
+
+    #[test]
+    fn a_held_life_lock_is_alive_whatever_the_pid_says() {
+        // Held: alive, and the pid is never asked (a reader that cannot open the process must not decide).
+        assert!(entry_alive(Some(true), || panic!("the pid asked although the lock answered")));
+        // Free or unreadable: the pid decides, both ways.
+        assert!(!entry_alive(Some(false), || false));
+        assert!(entry_alive(Some(false), || true));
+        assert!(!entry_alive(None, || false));
+        assert!(entry_alive(None, || true));
     }
 }
 

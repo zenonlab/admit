@@ -384,6 +384,62 @@ fn process_private_mb(pid: u32) -> Option<u64> {
     (unsafe { K32GetProcessMemoryInfo(h.0, &mut c, c.cb) } != 0).then(|| c.private as u64 / MB)
 }
 
+/// A ledger entry's LIFE LOCK (`admit_decide::entry_alive`) is held by the JOB ITSELF, never by its owner: the entry
+/// is opened with DELETE access sharing READ only, and that handle is DUPLICATED INTO THE CHILD (our own copy
+/// closed), so the kernel closes it exactly when the child exits, crash included. Two effects, both the kernel's:
+/// a probe asking read while refusing to share delete gets ERROR_SHARING_VIOLATION (held), and NO other process can
+/// delete the entry while the job lives, whatever it believes (a reader built before the lock included).
+/// 🛑 Never held by the owner (the `Hold`): a caller keeps its Hold after the child exits (peak read, wait) and
+/// the room the child gave back would stay counted (2026-12-17, door case: a rank-0 job got fewer cores).
+/// Nothing to prepare before the spawn on Windows (the Unix side needs it: an inherited descriptor).
+pub struct Life;
+
+const ENTRY_READ: u32 = 0x8000_0000; // GENERIC_READ
+const ENTRY_DELETE: u32 = 0x0001_0000; // DELETE
+const ENTRY_SHARE_READ: u32 = 0x1; // FILE_SHARE_READ
+const ENTRY_SHARE_WRITE: u32 = 0x2; // FILE_SHARE_WRITE
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+pub fn life_before(_dir: &Path, _cmd: &mut Command) -> Life {
+    Life
+}
+
+/// Writes the entry, then hands its life lock to the child. A lock that cannot be handed leaves the entry judged by
+/// its pid, as before the lock (never a job refused for it).
+pub fn write_entry_alive(_life: Life, entry: &Path, line: &str, child: &Child) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    crate::write_entry(entry, line)?;
+    let Ok(f) = std::fs::OpenOptions::new().access_mode(ENTRY_READ | ENTRY_DELETE).share_mode(ENTRY_SHARE_READ).open(entry) else { return Ok(()) };
+    let ours = Owned(f.into_raw_handle() as HANDLE);
+    let mut theirs: HANDLE = std::ptr::null_mut();
+    // SAFETY: our handle is live; the child's process handle is ours (std created it, full access); the copy lands
+    // in the child's table and is closed by the kernel at its exit. Ours is closed by `Owned` right after.
+    unsafe { DuplicateHandle(GetCurrentProcess(), ours.0, child.as_raw_handle() as HANDLE, &mut theirs, 0, 0, DUPLICATE_SAME_ACCESS) };
+    Ok(())
+}
+
+/// A life lock held by THIS process on its own file (a waiting request's claim: the asker's life is what matters):
+/// read, write and delete for us, read only for others, so nobody deletes it while we live and `entry_held` sees it
+/// held; the kernel closes it at our death. Let go and taken again around each rewrite (`Claim::write`).
+pub fn hold_own(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().access_mode(ENTRY_READ | ENTRY_WRITE | ENTRY_DELETE).share_mode(ENTRY_SHARE_READ).open(path)
+}
+
+const ENTRY_WRITE: u32 = 0x4000_0000; // GENERIC_WRITE
+
+/// `Some(true)`: the entry's job holds its life lock; `Some(false)`: nobody does; `None`: unreadable here (access
+/// refused, file gone). Plain readers (`fs::read_to_string` shares delete) never collide with the lock.
+pub fn entry_held(path: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new().access_mode(ENTRY_READ).share_mode(ENTRY_SHARE_READ | ENTRY_SHARE_WRITE).open(path) {
+        Ok(_) => Some(false),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// Creation time (100 ns since 1601) of a live process: with the pid, its identity. A process REFUSED to this
 /// reader (the admin door's, elevated under another logon) is read in the OS's process list instead.
 pub fn start_time(pid: u32) -> Option<u64> {

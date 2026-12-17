@@ -183,12 +183,15 @@ impl Hold {
         let text = fs::read_to_string(yield_mark(&self.entry)).ok()?;
         let (asker, who) = text.trim_end().split_once(' ')?;
         let (pid, start) = admit_decide::parse_ledger_name(asker)?;
-        os::alive(pid, start).then(|| who.to_string())
+        // The asker waits with a claim it holds the life lock of: that lock decides first, never a guessed pid.
+        admit_decide::entry_alive(asker_holds_claim(self.entry.parent()?, asker), || os::alive(pid, start)).then(|| who.to_string())
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        // The job's life lock (if the job still runs: Windows refuses the delete) is the kernel's: a later reader
+        // removes the entry once the job is gone.
         remove_entry(&self.entry);
     }
 }
@@ -230,8 +233,23 @@ fn yield_mark(entry: &Path) -> PathBuf {
     entry.with_extension("yield")
 }
 
-/// A waiting request's claim (`<pid>-<start>.<n>.want`): removed when the request starts or gives up.
-struct Claim(Option<PathBuf>);
+/// A waiting request's claim (`<pid>-<start>.<n>.want`): removed when the request starts or gives up. Its LIFE
+/// LOCK is held by this very process (`os::hold_own`): readers ask it, never guess from the pid (`entry_alive`).
+struct Claim(Option<PathBuf>, Option<fs::File>);
+
+impl Claim {
+    /// Writes the claim through `write_entry` (a RENAME: 🛑 that is what wakes every waiter's `LedgerWatch`, a
+    /// rewrite in place wakes none and a waiter sleeps on: door hung, 2026-12-17), then takes its life lock. A
+    /// rewrite lets the lock go for that instant (a rename onto a held file is refused on Windows): a reader then
+    /// judges the claim by its pid, as before the lock.
+    fn write(&mut self, p: PathBuf, line: &str) -> io::Result<()> {
+        self.1.take();
+        write_entry(&p, line)?;
+        self.1 = os::hold_own(&p).ok();
+        self.0 = Some(p);
+        Ok(())
+    }
+}
 
 /// The file a caller names (`ADMIT_WAIT_REPORT`) to learn how long its jobs waited at the door: a bench takes that
 /// time off its limit (a Linux caller under WSL adds it to WSLENV with `/p` for a Windows admit). Format: `admit_decide::wait_line`.
@@ -273,6 +291,8 @@ fn unix_ms() -> u64 {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        // The lock first: on Windows it refuses every delete, ours included.
+        self.1.take();
         if let Some(p) = self.0.take() {
             let _ = fs::remove_file(p);
         }
@@ -290,14 +310,25 @@ fn live_claims(dir: &Path, mine: Option<&Path>) -> Vec<(u64, u8, String)> {
         }
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else { continue };
         let Some((pid, start)) = admit_decide::parse_claim_name(file) else { continue };
-        match fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_claim_line(&t)) {
-            Some(c) if os::alive(pid, start) => out.push(c),
-            _ => {
-                let _ = fs::remove_file(&path);
-            }
+        // 🛑 Its life lock decides first (`entry_alive`), like a job's entry: a live asker is never removed.
+        if !admit_decide::entry_alive(os::entry_held(&path), || os::alive(pid, start)) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        if let Some(c) = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_claim_line(&t)) {
+            out.push(c);
         }
     }
     out
+}
+
+/// `Some(true)` when one of `asker`'s claims (`<asker>.<n>.want`) is held by its life lock; `None` otherwise (the
+/// pid then decides).
+fn asker_holds_claim(dir: &Path, asker: &str) -> Option<bool> {
+    let prefix = format!("{asker}.");
+    fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).any(|p| {
+        p.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.starts_with(&prefix) && f.ends_with(".want")) && os::entry_held(&p) == Some(true)
+    }).then_some(true)
 }
 
 /// This process's identity as the ledger names it.
@@ -638,7 +669,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let dir = ledger_dir();
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
     let mut configure = Some(configure);
-    let mut claim = Claim(None);
+    let mut claim = Claim(None, None);
     let mut report = WaitReport(None);
     // The machine unread: a profile written in machine.conf still applies (`Settings::policy_for`).
     let one_at_a_time = settings.policy_for(machine_memory().map(|m| m.0), has_battery(), has_desktop()).is_some_and(|p| p.one_heavy_at_a_time);
@@ -721,12 +752,15 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);
                 tell_ceiling(&mut cmd, req.max_mb, given, req.cores_vars);
+                // The entry's LIFE LOCK goes to the job itself (`admit_decide::entry_alive`): prepared before the spawn
+                // (Unix: an inherited descriptor), handed when the entry is written.
+                let life = os::life_before(&dir, &mut cmd);
                 let (child, kernel, key, ceiling) = os::spawn(cmd, plan, req).map_err(Error::Os)?;
                 let start = os::start_time(child.id()).unwrap_or(0);
                 let entry = dir.join(format!("{}-{start}", child.id()));
                 let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields || req.idle_stop, idle_stop: req.idle_stop }, if nested.is_some() { None } else { given }, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
-                if let Err(e) = write_entry(&entry, &line) {
+                if let Err(e) = os::write_entry_alive(life, &entry, &line, &child) {
                     drop(kernel);
                     return Err(Error::Os(format!("ledger entry {}: {e}", entry.display())));
                 }
@@ -809,8 +843,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let outside_only = settings.backfill && admit_decide::door_cannot_help(left, &door_held, settings.floor_mb, want);
                 if admit_decide::claim_rewrite(claim_outside, outside_only) {
                     let p = claim.0.clone().unwrap_or_else(|| dir.join(format!("{}.{}.want", me(), CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
-                    write_entry(&p, &admit_decide::claim_line(want, req.priority, req.name, outside_only)).map_err(|e| Error::Os(format!("claim {}: {e}", p.display())))?;
-                    claim.0 = Some(p);
+                    claim.write(p.clone(), &admit_decide::claim_line(want, req.priority, req.name, outside_only)).map_err(|e| Error::Os(format!("claim {}: {e}", p.display())))?;
                     claim_outside = Some(outside_only);
                 }
                 // Never a silent wait: every `wait-report-s`, what it waits for and who holds the room.
@@ -889,7 +922,8 @@ fn write_entry(path: &Path, line: &str) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Ledger entries whose process still lives (same pid AND same start); dead or torn ones are removed.
+/// Ledger entries whose job still lives: its life lock held, else same pid AND same start (`admit_decide::entry_alive`);
+/// dead or torn ones are removed.
 fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
     let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -898,6 +932,13 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else { continue };
         // A mark left by a dead job whose entry an older reader removed (it knew fewer marks): removed with it.
         let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+        // A provisional life lock (Unix, `os::life_before`) nobody holds: its writer died before naming it.
+        if ext == "newlife" {
+            if os::entry_held(&path) == Some(false) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
         if MARKS.contains(&ext) && !path.with_extension("").exists() {
             let _ = fs::remove_file(&path);
             continue;
@@ -905,7 +946,7 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
         let Some((pid, start)) = admit_decide::parse_ledger_name(file) else { continue };
         let entry = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_ledger_line(&t));
         match entry {
-            Some(entry) if os::alive(pid, start) => out.push((path, pid, entry)),
+            Some(entry) if admit_decide::entry_alive(os::entry_held(&path), || os::alive(pid, start)) => out.push((path, pid, entry)),
             _ => remove_entry(&path),
         }
     }
@@ -940,6 +981,59 @@ mod mark_tests {
         }
         assert!(live_entries(&d).is_empty());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "an orphan mark stayed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 2026-12-17: the fake PC lease's entry vanished while its process lived. The entry's life lock is held by the
+    /// JOB: while it runs the entry lives whatever its name's pid says (here a pid no process has) and nobody deletes
+    /// it (Windows); once the job exits the lock is gone (its owner still here) and the next reader removes it.
+    #[test]
+    fn an_entry_lives_exactly_as_long_as_its_job_holds_its_life_lock() {
+        let d = folder("life");
+        let entry = d.join("4000000000-3");
+        let line = admit_decide::ledger_line(64, 0, "-", admit_decide::Rank { priority: 0, yields: false, idle_stop: false }, None, "life test");
+        // A job that lives until its stdin closes.
+        let mut cmd = if cfg!(windows) { Command::new("cmd") } else { Command::new("cat") };
+        if cfg!(windows) {
+            cmd.args(["/d", "/c", "more"]);
+        }
+        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+        let life = os::life_before(&d, &mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        os::write_entry_alive(life, &entry, &line, &child).unwrap();
+        assert_eq!(os::entry_held(&entry), Some(true), "the running job does not hold its entry's life lock");
+        assert_eq!(live_entries(&d).len(), 1, "a held entry was judged dead by its pid");
+        #[cfg(windows)]
+        assert!(fs::remove_file(&entry).is_err(), "a held entry could be deleted");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(os::entry_held(&entry), Some(false), "the lock outlived its job");
+        assert!(live_entries(&d).is_empty());
+        assert!(!entry.exists(), "a dead entry stayed");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "a provisional life file stayed");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A waiting request's claim lives as long as ITS process holds the claim's life lock, whatever the pid in its
+    /// name says; rewritten (renamed into place, the lock taken again), it stays one live claim; dropped, it goes.
+    #[test]
+    fn a_claim_lives_as_long_as_its_asker_holds_its_life_lock() {
+        let d = folder("claim");
+        let p = d.join("4000000000-4.0.want");
+        let mut c = Claim(None, None);
+        c.write(p.clone(), &admit_decide::claim_line(64, 1, "claim test", false)).unwrap();
+        assert_eq!(os::entry_held(&p), Some(true), "the asker does not hold its claim's life lock");
+        assert_eq!(live_claims(&d, None).len(), 1, "a held claim was judged dead by its pid");
+        #[cfg(windows)]
+        assert!(fs::remove_file(&p).is_err(), "a held claim could be deleted");
+        c.write(p.clone(), &admit_decide::claim_line(128, 1, "claim test", false)).unwrap();
+        assert_eq!(live_claims(&d, None).first().map(|c| c.0), Some(128), "the rewritten claim was lost or kept its old text");
+        // A job asked to yield by this asker (named by a pid no process has) hears it while the claim is held.
+        assert_eq!(asker_holds_claim(&d, "4000000000-4"), Some(true), "the asker's held claim was not found");
+        assert_eq!(asker_holds_claim(&d, "4000000000-5"), None, "another asker's claim was taken for this one");
+        drop(c);
+        assert!(!p.exists(), "a dropped claim stayed");
+        assert_eq!(asker_holds_claim(&d, "4000000000-4"), None, "a dropped claim still answers for its asker");
         let _ = fs::remove_dir_all(&d);
     }
 

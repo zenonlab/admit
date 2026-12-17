@@ -21,7 +21,9 @@ unsafe extern "C" {
     fn geteuid() -> u32;
     fn getpid() -> c_int;
 }
+const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
 const MB_KB: u64 = 1024;
 
 pub fn default_settings_path() -> PathBuf {
@@ -265,6 +267,77 @@ impl MachineLock {
         }
         Ok(MachineLock(f))
     }
+}
+
+/// A ledger entry's LIFE LOCK (`admit_decide::entry_alive`) is held by the JOB ITSELF, never by its owner: a
+/// provisional file `<pid>-<n>.newlife` is created and flock(LOCK_EX)ed BEFORE the spawn, its descriptor kept open
+/// across exec in the child only (`pre_exec` clears close-on-exec there), then the file is written and renamed to
+/// the entry (flock follows the file) and our own descriptor closed. The lock then lives exactly as long as the job's
+/// processes keep it, released by the kernel at their death. 🛑 Never held by the owner (the `Hold`): a caller keeps
+/// its Hold after the child exits and the room it gave back would stay counted.
+pub struct Life(Option<(PathBuf, File)>);
+
+static LIFE_N: AtomicU32 = AtomicU32::new(0);
+const F_SETFD: c_int = 2;
+unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+pub fn life_before(dir: &Path, cmd: &mut Command) -> Life {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: getpid has no failure mode.
+    let p = dir.join(format!("{}-{}.newlife", unsafe { getpid() }, LIFE_N.fetch_add(1, Ordering::Relaxed)));
+    let Ok(f) = OpenOptions::new().create_new(true).write(true).open(&p) else { return Life(None) };
+    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+    // SAFETY: a live descriptor we own.
+    if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        let _ = fs::remove_file(&p);
+        return Life(None);
+    }
+    let fd = f.as_raw_fd();
+    // SAFETY: runs in the child between fork and exec; fcntl is async-signal-safe and touches only that descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            fcntl(fd, F_SETFD, 0);
+            Ok(())
+        });
+    }
+    Life(Some((p, f)))
+}
+
+/// Writes the entry: through the locked provisional file when there is one (renamed onto the entry, the lock goes
+/// with it), else as before (`write_entry`, judged by its pid). Our descriptor closes here: the child keeps its own.
+pub fn write_entry_alive(life: Life, entry: &Path, line: &str, _child: &Child) -> io::Result<()> {
+    let Life(Some((p, f))) = life else { return crate::write_entry(entry, line) };
+    let done = fs::write(&p, line).and_then(|_| fs::rename(&p, entry));
+    drop(f);
+    if done.is_err() {
+        let _ = fs::remove_file(&p);
+        return crate::write_entry(entry, line);
+    }
+    Ok(())
+}
+
+/// A life lock held by THIS process on its own file (a waiting request's claim): flock(LOCK_EX), released by the
+/// kernel at our death; the descriptor is close-on-exec (std). Let go and taken again around each rewrite (`Claim::write`).
+pub fn hold_own(path: &Path) -> io::Result<File> {
+    let f = OpenOptions::new().read(true).write(true).open(path)?;
+    // SAFETY: a live descriptor we own.
+    if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(f)
+}
+
+/// `Some(true)`: the entry's job holds its life lock; `Some(false)`: nobody does; `None`: unreadable here.
+/// flock locks belong to the open file: a probe in the owner's own process still sees it held.
+pub fn entry_held(path: &Path) -> Option<bool> {
+    let f = File::open(path).ok()?;
+    // SAFETY: a live descriptor we own; a shared lock taken here goes with `f`.
+    if unsafe { flock(f.as_raw_fd(), LOCK_SH | LOCK_NB) } == 0 {
+        return Some(false);
+    }
+    (io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock).then_some(true)
 }
 
 /// Nothing to hold on Unix: the scope lives with its processes and systemd collects it.
