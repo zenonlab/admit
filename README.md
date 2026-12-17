@@ -161,7 +161,7 @@ bad number is refused by name, never defaulted.
 ## Idle jobs, leases, backfill: a wait that is never blind
 A job started with `--stops-when-idle` (`Request::idle_stop`) that used under `idle-busy-pct` of one core over
 `idle-window-s` (the kernel's processor time of its job object or scope) is asked to stop by any waiting
-request, unless that request `--needs` it; `admit run` then exits 5 and the owner starts it again when needed.
+request, unless that request or ANY live job `--needs` it (a job's needs are written beside its ledger entry); `admit run` then exits 5 and the owner starts it again when needed.
 `admit hold` registers a lease: memory held outside any process, counted as held, released by its own command
 when asked. A request only memory outside the door can satisfy holds back no smaller one (`backfill`). A wait
 reports itself every `wait-report-s`. Every automation has its key; DESIGN.md section 12.

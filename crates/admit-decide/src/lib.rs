@@ -447,6 +447,62 @@ pub fn is_idle(first: (u64, u64), now: (u64, u64), window_ms: u64, busy_pct: u64
     Some(used.saturating_mul(100) < busy_pct.saturating_mul(elapsed))
 }
 
+/// One turn of idle measurement for one opted-in job: idle now, the window's first sample to keep, and when an
+/// undecided or busy job can be judged again (the wait wakes then). `first` = `None` the first time: the window
+/// starts now. Busy = a new window from now; a time that went back = a new window from now too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleStep {
+    pub idle: bool,
+    pub first: (u64, u64),
+    pub look_in_ms: Option<u64>,
+}
+
+pub fn idle_step(first: Option<(u64, u64)>, now: (u64, u64), window_ms: u64, busy_pct: u64) -> IdleStep {
+    let first = first.unwrap_or(now);
+    match is_idle(first, now, window_ms, busy_pct) {
+        Some(true) => IdleStep { idle: true, first, look_in_ms: None },
+        Some(false) => IdleStep { idle: false, first: now, look_in_ms: Some(window_ms) },
+        None => IdleStep {
+            idle: false,
+            first: if now.1 < first.1 { now } else { first },
+            look_in_ms: Some(first.0.saturating_add(window_ms).saturating_sub(now.0).max(1)),
+        },
+    }
+}
+
+/// Whether a waiting request (re)writes its claim: none written yet, or its « outside only » mark changed.
+/// 🛑 Never at every turn: each write wakes every waiter (two waiters would wake each other forever).
+pub fn claim_rewrite(written: Option<bool>, outside_only: bool) -> bool {
+    written != Some(outside_only)
+}
+
+/// Whether a waiting request says now what it waits for: every `every_s` seconds (0 = never), never before it
+/// has waited that long.
+pub fn report_due(every_s: u64, since_report_ms: u128, since_begin_ms: u128) -> bool {
+    let every = u128::from(every_s) * 1000;
+    every_s > 0 && since_report_ms >= every && since_begin_ms >= every
+}
+
+/// Whether the wait also re-decides every `OUTSIDE_RECHECK`: memory held OUTSIDE the door (no kernel tells when it
+/// comes back), or a claim that waits for nothing but that memory.
+pub fn waits_outside(next: Next, outside_only: bool) -> bool {
+    next == Next::WaitForMemory || outside_only
+}
+
+/// One distribution's `head -v -n 1` answer, per unit in `units` order: (memory MB of `memory.current`, processor
+/// ms of `cpu.stat`); `None` = that file absent from the answer (then counted whole, never called idle).
+pub fn wsl_unit_reads(units: &[&str], text: &str) -> Vec<(Option<u64>, Option<u64>)> {
+    let mem = parse_head_blocks(text);
+    let cpu = parse_cpu_blocks(text);
+    let find = |blocks: &[(String, u64)], file: String| blocks.iter().find(|(f, _)| *f == file).map(|(_, v)| *v);
+    units.iter().map(|u| (find(&mem, wsl_unit_cgroup_file(u)), find(&cpu, wsl_unit_cpu_file(u)))).collect()
+}
+
+/// The read of `unit` in `distro` among those measured this turn; `(None, None)` when it was not.
+pub fn unit_read(reads: &[((String, String), (Option<u64>, Option<u64>))], distro: &str, unit: &str) -> (Option<u64>, Option<u64>) {
+    reads.iter().find(|((d, u), _)| d == distro && u == unit).map_or((None, None), |(_, r)| *r)
+}
+
 /// BACKFILL (DESIGN.md section 12): could the door's own jobs ever make room for this request? Room if every one of
 /// them ended = memory left + what they hold now. No: it waits only for memory held OUTSIDE the door, so its claim
 /// must hold back no smaller request that fits now (`claim_line(.., outside: true)`). Unreadable use = counted as
@@ -482,6 +538,19 @@ pub fn wsl_unit_cpu_file(unit: &str) -> String {
 /// (a disk image in a RAM disk). One integer; anything else = `None` (then the entry counts as a plain job).
 pub fn parse_lease(text: &str) -> Option<u64> {
     text.trim().parse().ok()
+}
+
+/// A NEEDS mark (`<entry>.needs`, DESIGN.md section 12): the names of the jobs a live job needs, one per line,
+/// cleaned like a ledger name; empty lines dropped.
+pub fn parse_needs(text: &str) -> Vec<String> {
+    text.lines().map(clean_name).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()
+}
+
+/// A job is NEEDED, so never asked to stop for idleness or rank, when the waiting request names it OR when any LIVE
+/// job of the door names it (`live`: their `.needs` marks). 🛑 2026-12-17: the fake PC's disk lease, needed by the
+/// chain using it, was asked to go by a build that did not know it (only the asker's own needs were read).
+pub fn is_needed(name: &str, own: &[&str], live: &[Vec<String>]) -> bool {
+    own.contains(&name) || live.iter().any(|n| n.iter().any(|x| x == name))
 }
 
 /// The line a waiting request writes every `wait-report-s` (DESIGN.md section 12): what it asks, for how long it
@@ -891,6 +960,17 @@ mod idle_tests {
     }
 
     #[test]
+    fn a_job_a_live_job_needs_is_needed_by_every_request() {
+        let live = vec![parse_needs("fake PC disk\n\n  \n"), parse_needs("^other\r\n")];
+        assert_eq!(live[0], vec!["fake PC disk".to_string()]);
+        assert_eq!(live[1], vec!["other".to_string()]);
+        assert!(is_needed("fake PC disk", &[], &live), "a live job's need protects from every asker");
+        assert!(is_needed("vm", &["vm"], &[]), "the asker's own need");
+        assert!(!is_needed("vm", &["disk"], &live), "nobody needs it");
+        assert!(!is_needed("fake PC", &[], &live), "a name is matched whole, never by prefix");
+    }
+
+    #[test]
     fn processor_time_and_leases_are_read_by_file() {
         let t = "==> /sys/fs/cgroup/system.slice/a.scope/cpu.stat <==\nusage_usec 2500000\n\n==> /b/cpu.stat <==\nnope\n";
         assert_eq!(parse_cpu_blocks(t), vec![("/sys/fs/cgroup/system.slice/a.scope/cpu.stat".to_string(), 2_500)]);
@@ -914,6 +994,66 @@ mod idle_tests {
         let r = admit(Some(5_000), &held3(), 3_000, 4_000).unwrap_err();
         let line = waiting_report("build", 4_000, 125, &r);
         assert!(line.starts_with("admit: build (4000 MB) has waited 2 min 5 s: memory left 5000 MB"), "{line}");
+    }
+
+    #[test]
+    fn an_automation_turned_on_by_name_is_on() {
+        let s = parse_settings("idle-stop no\nbackfill no\n").unwrap();
+        assert!(!s.idle_stop && !s.backfill);
+        let s = parse_settings("idle-stop yes\nbackfill yes\n").unwrap();
+        assert!(s.idle_stop && s.backfill, "yes is on, whatever the default");
+    }
+
+    /// The window starts at the first sample; a busy job starts a new one; an undecided job is looked at again when
+    /// its window ends; a time that went back restarts the window.
+    #[test]
+    fn an_idle_job_is_judged_over_one_window_each_turn() {
+        let first = idle_step(None, (1_000, 50), 10_000, 5);
+        assert_eq!(first, IdleStep { idle: false, first: (1_000, 50), look_in_ms: Some(10_000) });
+        let later = idle_step(Some((1_000, 50)), (4_000, 60), 10_000, 5);
+        assert_eq!(later, IdleStep { idle: false, first: (1_000, 50), look_in_ms: Some(7_000) });
+        assert_eq!(idle_step(Some((1_000, 50)), (11_000, 60), 10_000, 5), IdleStep { idle: true, first: (1_000, 50), look_in_ms: None });
+        assert_eq!(idle_step(Some((1_000, 50)), (11_000, 9_050), 10_000, 5), IdleStep { idle: false, first: (11_000, 9_050), look_in_ms: Some(10_000) });
+        assert_eq!(idle_step(Some((1_000, 50)), (4_000, 10), 10_000, 5).first, (4_000, 10), "time went back: new window");
+        assert_eq!(idle_step(Some((1_000, 50)), (10_999, 50), 10_000, 5).look_in_ms, Some(1), "never a zero wait");
+    }
+
+    #[test]
+    fn a_claim_is_rewritten_only_when_it_changes() {
+        assert!(claim_rewrite(None, false));
+        assert!(claim_rewrite(None, true));
+        assert!(!claim_rewrite(Some(true), true));
+        assert!(!claim_rewrite(Some(false), false));
+        assert!(claim_rewrite(Some(false), true));
+        assert!(claim_rewrite(Some(true), false));
+    }
+
+    #[test]
+    fn a_wait_report_comes_every_period_and_never_when_off() {
+        assert!(!report_due(0, 10_000_000, 10_000_000), "0 = off");
+        assert!(report_due(5, 5_000, 5_000));
+        assert!(!report_due(5, 4_999, 5_000));
+        assert!(!report_due(5, 5_000, 4_999), "never before it waited one period");
+        assert!(!report_due(5, 1, 1));
+    }
+
+    #[test]
+    fn only_memory_outside_the_door_is_rechecked_by_time() {
+        assert!(waits_outside(Next::WaitForMemory, false));
+        assert!(waits_outside(Next::Refuse, true));
+        assert!(!waits_outside(Next::Refuse, false));
+    }
+
+    #[test]
+    fn each_wsl_unit_gets_its_own_memory_and_processor_time() {
+        let t = "==> /sys/fs/cgroup/system.slice/a.scope/memory.current <==\n2097152\n\
+                 ==> /sys/fs/cgroup/system.slice/a.scope/cpu.stat <==\nusage_usec 3000000\n\
+                 ==> /sys/fs/cgroup/system.slice/b.service/cpu.stat <==\nusage_usec 1000\n";
+        assert_eq!(wsl_unit_reads(&["a.scope", "b", "c.scope"], t), vec![(Some(2), Some(3_000)), (None, Some(1)), (None, None)]);
+        let reads = vec![(("arch".to_string(), "a.scope".to_string()), (Some(2), Some(3_000))), (("deb".to_string(), "a.scope".to_string()), (Some(9), None))];
+        assert_eq!(unit_read(&reads, "deb", "a.scope"), (Some(9), None));
+        assert_eq!(unit_read(&reads, "arch", "a.scope"), (Some(2), Some(3_000)));
+        assert_eq!(unit_read(&reads, "arch", "b"), (None, None));
     }
 }
 

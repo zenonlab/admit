@@ -190,6 +190,49 @@ fn a_request_that_waits_says_so_in_the_report_its_caller_named() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// 2026-12-17: a fake PC lease whose release failed ended anyway and left 5.5 GB uncounted. A more important
+/// request asks the lease; its release (here: exit 3) fails; the lease says so and STAYS held, the asker waits on.
+#[test]
+fn a_lease_whose_release_fails_stays_held() {
+    let Some(left) = admit::memory_left_mb() else { return };
+    let base = std::env::temp_dir().join(format!("admit-lease-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), "floor-mb 0\nwait-report-s 0\n").unwrap();
+    let me = me();
+    let log = base.join("hold.err");
+    // The release command inherits the role: this test binary exiting 3.
+    let mut hold = admit(&base)
+        .args(["hold", "--name", "disk", "--mb", "2000", "--"])
+        .args(role_args(&me))
+        .env(ROLE, "exit:3")
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let said = || std::fs::read_to_string(&log).unwrap_or_default();
+    let until = |what: &str| {
+        for _ in 0..400 {
+            if said().contains(what) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    };
+    assert!(until("holds 2000 MB"), "lease not registered: {}", said());
+    // Fits only once the lease's 2000 MB come back: the lease (rank 0) is asked by this rank 2 request.
+    let asker_max = (left + 1_000).to_string();
+    let mut asker = admit(&base).args(["run", "--name", "asker", "--priority", "2", "--max", &asker_max, "--"]).args(role_args(&me)).env(ROLE, "exit:0").stderr(Stdio::null()).spawn().unwrap();
+    let kept = until("the lease stays held");
+    let alive = hold.try_wait().unwrap().is_none();
+    let _ = asker.kill();
+    let _ = asker.wait();
+    let _ = hold.kill();
+    let _ = hold.wait();
+    assert!(kept && alive, "a failed release ended the lease: {}", said());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn me() -> PathBuf {
     std::env::current_exe().unwrap()
 }

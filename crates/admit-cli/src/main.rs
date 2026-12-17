@@ -391,44 +391,17 @@ fn main() -> ExitCode {
 
 /// `admit hold`: registers a lease (`Request::lease`) kept by a child that does nothing, and waits. Asked to give way
 /// (a more important request, or idle with `--stops-when-idle`), it runs ITS release command, then ends the lease.
-/// The release command fails: said, exit 1, the lease ended all the same (the memory may still be held: the next
-/// reading of the machine says it, nothing is assumed).
+/// 🛑 The release runs WHILE the lease is held (its memory is held until released). It fails: said, the lease STAYS
+/// registered and the ask is declined (2026-12-17: a lease that ended on a failed release left 5.5 GB uncounted);
+/// another request may ask again.
 fn hold(args: &[String]) -> ExitCode {
-    let mut name = None;
-    let mut mb = None;
-    let mut priority = 0u8;
-    let mut idle_stop = false;
-    let mut i = 0;
-    let release: Vec<String> = loop {
-        match args.get(i).map(String::as_str) {
-            Some("--") => break args[i + 1..].to_vec(),
-            Some("--name") => {
-                name = args.get(i + 1).cloned();
-                i += 1;
-            }
-            Some("--mb") => {
-                mb = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
-                i += 1;
-            }
-            Some("--priority") => {
-                priority = match args.get(i + 1).and_then(|v| v.parse().ok()) {
-                    Some(p) => p,
-                    None => return usage_hold("--priority needs 0 to 255"),
-                };
-                i += 1;
-            }
-            Some("--stops-when-idle") => idle_stop = true,
-            Some(o) => return usage_hold(&format!("unknown option {o}")),
-            None => break Vec::new(),
-        }
-        i += 1;
+    let a = match parse_hold(args) {
+        Ok(a) => a,
+        Err(why) => return usage_hold(&why),
     };
-    let (Some(name), Some(mb)) = (name, mb) else { return usage_hold("--name and --mb are required") };
-    if release.is_empty() {
-        return usage_hold("no release command after --");
-    }
     let Ok(me) = std::env::current_exe() else { return usage_hold("cannot find admit itself") };
-    let req = admit::Request { name: &name, max_mb: mb, priority, yields: true, idle_stop, lease: true, ..Default::default() };
+    let req = lease_request(&a);
+    let HoldArgs { name, mb, release, .. } = &a;
     let (mut child, hold) = match admit::run(&req, &me, |c| {
         c.arg("keep-lease");
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
@@ -448,18 +421,64 @@ fn hold(args: &[String]) -> ExitCode {
         if let Some(who) = hold.asked_to_yield() {
             eprintln!("admit: lease {name}: {who} needs its {mb} MB, releasing");
             let code = std::process::Command::new(&release[0]).args(&release[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127);
+            if code != 0 {
+                eprintln!("admit: lease {name}: release command ended {code}: the lease stays held");
+                hold.decline_ask();
+                continue;
+            }
             stop_tree(child.id());
             drop(hold);
             let _ = child.kill();
             let _ = child.wait();
-            if code != 0 {
-                eprintln!("admit: lease {name}: release command ended {code}");
-                return ExitCode::from(1);
-            }
             return ExitCode::SUCCESS;
         }
         std::thread::sleep(WATCH_EVERY);
     }
+}
+
+struct HoldArgs {
+    name: String,
+    mb: u64,
+    priority: u8,
+    idle_stop: bool,
+    release: Vec<String>,
+}
+
+fn parse_hold(args: &[String]) -> Result<HoldArgs, String> {
+    let (mut name, mut mb, mut priority, mut idle_stop) = (None, None, 0u8, false);
+    let mut i = 0;
+    let release: Vec<String> = loop {
+        match args.get(i).map(String::as_str) {
+            Some("--") => break args[i + 1..].to_vec(),
+            Some("--name") => {
+                name = args.get(i + 1).cloned();
+                i += 1;
+            }
+            Some("--mb") => {
+                mb = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
+                i += 1;
+            }
+            Some("--priority") => {
+                priority = args.get(i + 1).and_then(|v| v.parse().ok()).ok_or("--priority needs 0 to 255")?;
+                i += 1;
+            }
+            Some("--stops-when-idle") => idle_stop = true,
+            Some(o) => return Err(format!("unknown option {o}")),
+            None => break Vec::new(),
+        }
+        i += 1;
+    };
+    let (Some(name), Some(mb)) = (name, mb) else { return Err("--name and --mb are required".into()) };
+    if release.is_empty() {
+        return Err("no release command after --".into());
+    }
+    Ok(HoldArgs { name, mb, priority, idle_stop, release })
+}
+
+/// A lease always yields (a waiting request asks its release) and asks no room (its memory is already out of
+/// « memory left »).
+fn lease_request(a: &HoldArgs) -> admit::Request<'_> {
+    admit::Request { name: &a.name, max_mb: a.mb, priority: a.priority, yields: true, idle_stop: a.idle_stop, lease: true, ..Default::default() }
 }
 
 /// The keeper does nothing. Windows: it dies with its `admit hold` (the job closes with its last handle,
@@ -488,4 +507,40 @@ fn usage_hold(why: &str) -> ExitCode {
 fn bad_jobs() -> ExitCode {
     eprintln!("usage: admit jobs [--below P]");
     ExitCode::from(USAGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// DESIGN.md section 12: the CLI hands the idle stop and every need to the door; without them a VM between
+    /// benches is never stopped, and a job its chain needs is released under it.
+    #[test]
+    fn idle_stop_and_needs_reach_the_request() {
+        let a = parse(&args(&["--max", "64", "--stops-when-idle", "--needs", "fake PC disk", "--needs", "vm", "--", "prog"])).unwrap();
+        assert!(a.idle_stop, "--stops-when-idle lost");
+        assert_eq!(a.needs, vec!["fake PC disk".to_string(), "vm".to_string()]);
+        let b = parse(&args(&["--max", "64", "--", "prog"])).unwrap();
+        assert!(!b.idle_stop && b.needs.is_empty(), "idle stop and needs are opt-in");
+        assert!(parse(&args(&["--max", "64", "--needs"])).is_err(), "--needs without a name");
+    }
+
+    /// A lease stops when idle only if asked (a disk image its owner cannot rebuild must never go by itself).
+    #[test]
+    fn a_lease_takes_its_options_and_refuses_what_is_missing() {
+        let a = parse_hold(&args(&["--name", "disk", "--mb", "5508", "--priority", "1", "--stops-when-idle", "--", "rel", "-x"])).unwrap();
+        assert!(a.name == "disk" && a.mb == 5508 && a.priority == 1 && a.idle_stop && a.release == args(&["rel", "-x"]));
+        let b = parse_hold(&args(&["--name", "disk", "--mb", "5", "--", "rel"])).unwrap();
+        assert!(!b.idle_stop && b.priority == 0, "idle stop is opt-in");
+        assert!(parse_hold(&args(&["--name", "disk", "--", "rel"])).is_err(), "--mb required");
+        assert!(parse_hold(&args(&["--name", "disk", "--mb", "5"])).is_err(), "a release command required");
+        assert!(parse_hold(&args(&["--name", "d", "--mb", "5", "--priority", "x", "--", "r"])).is_err());
+        assert!(parse_hold(&args(&["--bogus"])).is_err());
+        let r = lease_request(&a);
+        assert!(r.yields && r.lease && r.idle_stop && r.max_mb == 5508 && r.priority == 1 && r.name == "disk", "a lease yields, by its own name");
+    }
 }

@@ -403,6 +403,47 @@ fn door() {
         assert_eq!(who.as_deref(), Some("background"), "the idle job was never asked to stop");
     }
 
+    // 12. NEEDED BY A LIVE JOB (DESIGN.md section 12): an idle job that a RUNNING job needs (its `.needs` mark) is
+    //     never asked to stop, whoever waits; its room comes when the needer ends. 2026-12-17: the fake PC's disk
+    //     lease, in use by its chain, was asked to go by a build that did not know it.
+    let mut used = admit::run(&admit::Request { priority: 2, idle_stop: true, ..req("used disk", 1_000, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("idle disk admitted");
+    let measured = used.ceiling_enforced();
+    let mut user = admit::run(&admit::Request { needs: &["used disk"], ..req("disk user", 64, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("the disk's user admitted");
+    let left = admit::memory_left_mb().unwrap();
+    let watcher = std::thread::spawn(move || {
+        let mut who = None;
+        // Twice the idle window: unneeded, it would be asked within it.
+        for _ in 0..100 {
+            who = used.hold().asked_to_yield();
+            if who.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(user.child().stdin.take());
+        let _ = user.wait();
+        drop(user);
+        drop(used.child().stdin.take());
+        let _ = used.wait();
+        drop(used);
+        who
+    });
+    let mut low = admit::run(&admit::Request { priority: 0, ..req("background", left - 700, true) }, &me, child("eat:1")).expect("room came when the needer ended");
+    assert!(low.wait().unwrap().success());
+    drop(low);
+    let who = watcher.join().unwrap();
+    if measured {
+        assert_eq!(who, None, "a job a live job needs was asked to stop");
+    }
+
     // 11. A LEASE: memory held outside any process (a disk image in a RAM disk) is registered without waiting
     //     and counted as held, whole, by every door.
     let lease = admit::run(&admit::Request { lease: true, ..req("disk image", 900, false) }, &me, |c| {

@@ -177,10 +177,36 @@ pub fn start_time(pid: u32) -> Option<u64> {
     t[t.rfind(')')? + 2..].split_whitespace().nth(19)?.parse().ok()
 }
 
+/// 🛑 A ZOMBIE is dead: a job whose process exited but whose parent has not reaped it yet still answers signal 0
+/// (kill(2)), and its pidfd / kqueue exit event has already fired. Counted alive, a request waiting for it woke and
+/// slept again forever (CI 2026-12-15 to 12-17, door case 8 on Linux and macOS: « never woke at the holder's death »).
 pub fn alive(pid: u32, start: u64) -> bool {
     // SAFETY: signal 0 only checks existence and permission.
     let exists = unsafe { kill(pid as c_int, 0) } == 0 || io::Error::last_os_error().raw_os_error() == Some(1);
-    exists && start_time(pid) == Some(start)
+    exists && !zombie(pid) && start_time(pid) == Some(start)
+}
+
+/// Linux: state `Z` in /proc/<pid>/stat (first field after the LAST ')'). macOS: `pbi_status == SZOMB` of
+/// proc_pidinfo(PROC_PIDTBSDINFO) (libproc; struct proc_bsdinfo starts with pbi_flags, pbi_status). Unreadable =
+/// not a zombie (the start time still decides).
+fn zombie(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut std::ffi::c_void, size: c_int) -> c_int;
+        }
+        const PROC_PIDTBSDINFO: c_int = 3;
+        const SZOMB: u32 = 5;
+        // struct proc_bsdinfo is 136 bytes; only pbi_status (2nd u32) is read.
+        let mut info = [0u32; 34];
+        // SAFETY: a local buffer of the size given.
+        let n = unsafe { proc_pidinfo(pid as c_int, PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as c_int) };
+        return n as usize == std::mem::size_of_val(&info) && info[1] == SZOMB;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| t.rfind(')').and_then(|i| t[i + 1..].trim_start().chars().next())) == Some('Z')
+    }
 }
 
 /// What a ledger job holds: its cgroup's `memory.current` when it runs in an admit scope; otherwise unknown
