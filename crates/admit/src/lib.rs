@@ -1076,3 +1076,32 @@ mod refusal_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod gone_tests {
+    /// 19/12/2026 (CI door case 12 hung 120 s on Linux): a request waiting on a job that ended BEFORE its wait began,
+    /// beside a ledger nobody changes again, wakes at once: an awaited pid already gone IS the end it waits for.
+    /// Sabotage: the gone pid filtered out in silence (the former code): the wait never returns, red at the bound.
+    #[test]
+    fn a_job_already_gone_wakes_the_wait_at_once() {
+        let me = std::env::current_exe().unwrap();
+        let mut c = std::process::Command::new(&me).arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = c.id();
+        assert!(c.wait().unwrap().success());
+        // Windows: the child's handle keeps the process object alive (OpenProcess would succeed, signaled);
+        // dropped here, the pid is truly gone as on Linux after the reap.
+        drop(c);
+        let dir = std::env::temp_dir().join(format!("admit-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || {
+            let watch = super::os::LedgerWatch::new(&d);
+            let _ = tx.send(super::os::wait_any_exit(&[pid], watch.as_ref(), None));
+        });
+        // DECLARED bound: the wake is immediate; 10 s only tells a hang from a slow runner.
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(r, Ok(Ok(()))), "a wait on a job already gone never woke: {r:?}");
+    }
+}

@@ -527,11 +527,28 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>, recheck: Option<
             fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
         }
         const PIDFD_OPEN: i64 = 434;
-        // SAFETY: pidfd_open takes (pid, flags) and returns a descriptor we close below.
-        let mut fds: Vec<PollFd> = pids.iter().filter_map(|p| {
+        const ESRCH: i32 = 3;
+        // 🛑 A pid already GONE is the very end this waits for (19/12/2026, CI door case 12 hung 120 s, ledger left
+        //    with only a yield mark and the waiter's claim): both awaited jobs ended between the decision and the
+        //    watch, pidfd_open said ESRCH, the pid was dropped in silence and poll waited for a ledger change that
+        //    never came. Gone ⇒ back now, the caller re-decides. NEVER filter a failed open out again.
+        let mut gone = false;
+        let mut fds: Vec<PollFd> = Vec::with_capacity(pids.len() + 1);
+        for p in pids {
+            // SAFETY: pidfd_open takes (pid, flags) and returns a descriptor we close below.
             let fd = unsafe { syscall(PIDFD_OPEN, *p as c_int, 0 as c_int) };
-            (fd >= 0).then_some(PollFd { fd: fd as c_int, events: 1, revents: 0 })
-        }).collect();
+            if fd >= 0 {
+                fds.push(PollFd { fd: fd as c_int, events: 1, revents: 0 });
+            } else if io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+                gone = true;
+            }
+        }
+        if gone {
+            for f in &fds {
+                unsafe { close(f.fd) };
+            }
+            return Ok(());
+        }
         let owned = fds.len();
         if let Some(w) = watch {
             fds.push(PollFd { fd: w.0, events: 1, revents: 0 });

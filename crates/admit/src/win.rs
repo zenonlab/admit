@@ -782,7 +782,19 @@ impl Drop for LedgerWatch {
 /// request was REFUSED at once instead of waiting (relay test red on macOS). Nothing to wait for = Ok (re-decide).
 /// `recheck`: memory held OUTSIDE the door, also back after this long (`OUTSIDE_RECHECK`: why).
 pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>, recheck: Option<std::time::Duration>) -> Result<(), String> {
-    let hs: Vec<Owned> = pids.iter().take(63).filter_map(|p| Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) })).collect();
+    // 🛑 A pid already GONE is the very end this waits for (19/12/2026, CI door case 12 hung on Linux, same shape
+    //    here): OpenProcess on an exited process fails with ERROR_INVALID_PARAMETER; dropped in silence, the wait
+    //    would sleep on a ledger nobody changes again. Gone ⇒ back now, the caller re-decides. Access denied (5) is a
+    //    LIVE process we may not open (a SYSTEM pool): never taken for gone (that would spin).
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let mut hs: Vec<Owned> = Vec::with_capacity(pids.len().min(63));
+    for p in pids.iter().take(63) {
+        match Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) }) {
+            Some(h) => hs.push(h),
+            None if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER => return Ok(()),
+            None => {}
+        }
+    }
     let mut raw: Vec<HANDLE> = hs.iter().map(|h| h.0).collect();
     if let Some(w) = watch {
         raw.push(w.0);
