@@ -13,3 +13,8 @@ repository = "https://github.com/zenonlab/admit"
 
 [workspace.dependencies]
 admit-decide = { path = "crates/admit-decide", version = "0.1.0" }
+
+# Third-party libraries OPTIMISED in development: our code stays debug, a test that runs a library
+# (rendering, parsing) is several times faster. `stack check` requires it (stack-plan dev_libraries).
+[profile.dev.package."*"]
+opt-level = 3

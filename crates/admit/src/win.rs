@@ -114,7 +114,10 @@ unsafe extern "system" {
     fn GetExitCodeProcess(p: HANDLE, code: *mut u32) -> i32;
     fn GetLastError() -> u32;
     fn CloseHandle(h: HANDLE) -> i32;
-    fn CreateMutexW(attr: *mut c_void, owner: i32, name: *const u16) -> HANDLE;
+    fn CreateMutexExW(attr: *mut SecurityAttributes, name: *const u16, flags: u32, access: u32) -> HANDLE;
+    fn LocalFree(m: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> HANDLE;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     fn WaitForMultipleObjects(n: u32, h: *const HANDLE, all: i32, ms: u32) -> u32;
     fn ReleaseMutex(h: HANDLE) -> i32;
@@ -155,6 +158,18 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const STILL_ACTIVE: u32 = 259;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const WAIT_OBJECT_0: u32 = 0;
+/// What the door does with the machine lock: wait on it, release it (OpenMutexW: SYNCHRONIZE is what a mutex needs).
+const LOCK_ACCESS: u32 = SYNCHRONIZE | 0x0001; // | MUTEX_MODIFY_STATE
+/// The machine lock's DACL: SYSTEM and administrators all rights, every signed-in user (AU) LOCK_ACCESS.
+const LOCK_SDDL: &str = "D:(A;;0x1F0001;;;SY)(A;;0x1F0001;;;BA)(A;;0x100001;;;AU)";
+
+/// SECURITY_ATTRIBUTES (minwinbase.h).
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
+}
 const WAIT_ABANDONED: u32 = 0x80;
 const INFINITE: u32 = u32::MAX;
 const CREATE_SUSPENDED: u32 = 0x4;
@@ -606,19 +621,42 @@ pub struct MachineLock(Owned);
 
 impl MachineLock {
     pub fn take(dir: &Path) -> Result<MachineLock, String> {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in dir.to_string_lossy().to_lowercase().bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        let name = wide(OsStr::new(&lock_name(dir)));
+        // 🛑 ONE LOCK FOR EVERY ACCOUNT OF THE MACHINE (2026-12-19): CreateMutexW asks MUTEX_ALL_ACCESS and, with no
+        // attributes, the mutex gets the DEFAULT DACL of its creator's token. An admit started ELEVATED (admin task)
+        // created it for administrators only: every plain admit that came while it lived failed « machine lock » (code 4,
+        // every waiting build of the PC refused; measured: same ledger under another lock name = no failure). So the
+        // mutex is created with an explicit descriptor (LOCK_SDDL: any signed-in user may wait on it and release it) and
+        // opened asking only what the door uses (LOCK_ACCESS), which no creator can refuse. NEVER back to CreateMutexW
+        // nor a NULL descriptor. The Unix twin: `.lock` set 0666. Test `the_machine_lock_opens_to_every_signed_in_user`.
+        let sddl = wide(OsStr::new(LOCK_SDDL));
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated SDDL; the descriptor is freed by LocalFree below, after the create that copies it.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) } == 0 {
+            return Err(format!("lock descriptor: {}", io::Error::last_os_error()));
         }
-        let name = wide(OsStr::new(&format!("Global\\admit-{h:016x}")));
-        // SAFETY: handle owned; name NUL-terminated.
-        let m = Owned::new(unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) }).ok_or_else(|| io::Error::last_os_error().to_string())?;
+        let mut attr = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
+        // SAFETY: handle owned; name NUL-terminated; `attr` and its descriptor live across the call.
+        let raw = unsafe { CreateMutexExW(&mut attr, name.as_ptr(), 0, LOCK_ACCESS) };
+        let made = io::Error::last_os_error();
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW, freed once.
+        unsafe { LocalFree(sd) };
+        let m = Owned::new(raw).ok_or_else(|| made.to_string())?;
         // SAFETY: a live mutex handle. An abandoned mutex (holder died) is ours, its decision never happened.
         match unsafe { WaitForSingleObject(m.0, INFINITE) } {
             WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(MachineLock(m)),
             _ => Err(io::Error::last_os_error().to_string()),
         }
     }
+}
+
+/// The kernel name of the machine lock of the ledger `dir` (FNV-1a of its lowercased path: two ledgers never share it).
+fn lock_name(dir: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.to_string_lossy().to_lowercase().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Global\\admit-{h:016x}")
 }
 
 impl Drop for MachineLock {
@@ -777,6 +815,32 @@ mod tests {
 
     /// 17/12/2026: CreateJobObjectW opens a job that already has the name; a child assigned into a job of another
     /// admit (pid reused) was refused « access denied ». A name already taken is passed over, never adopted.
+    /// 2026-12-19: an admit started elevated created the machine lock with its token's default DACL (administrators
+    /// only); every plain admit then failed « machine lock » and each waiting build of the PC died with code 4. The
+    /// kernel object itself is read: its DACL MUST let any signed-in user wait on it and release it.
+    #[test]
+    fn the_machine_lock_opens_to_every_signed_in_user() {
+        let dir = std::env::temp_dir().join(format!("admit-lock-dacl-{}", std::process::id()));
+        let _lock = MachineLock::take(&dir).expect("the machine lock was refused");
+        // The door's handle may only wait and release (LOCK_ACCESS): the creator, owner, reads the DACL by a 2nd one.
+        let name = wide(OsStr::new(&lock_name(&dir)));
+        // SAFETY: NUL-terminated name; READ_CONTROL (0x20000), the owner's implicit right; handle owned.
+        let read = Owned::new(unsafe { OpenMutexW(0x0002_0000, 0, name.as_ptr()) }).expect("the lock's owner cannot read its DACL");
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a live handle we own; SE_KERNEL_OBJECT (6), DACL_SECURITY_INFORMATION (4); freed by LocalFree.
+        let r = unsafe { GetSecurityInfo(read.0, 6, 4, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd) };
+        assert_eq!(r, 0, "the lock's DACL is unreadable");
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: `sd` is a descriptor GetSecurityInfo returned; `text` freed by LocalFree.
+        assert_ne!(unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 4, &mut text, &mut len) }, 0);
+        // SAFETY: `len` UTF-16 units written by the call above.
+        let dacl = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len as usize) });
+        unsafe { LocalFree(text.cast()) };
+        unsafe { LocalFree(sd) };
+        assert!(dacl.contains("(A;;0x100001;;;AU)"), "a plain user cannot take a lock an elevated admit created: {dacl}");
+    }
+
     #[test]
     fn a_job_name_already_taken_is_never_adopted() {
         let me = std::process::id();
@@ -819,6 +883,9 @@ unsafe extern "system" {
     fn OpenProcessToken(p: HANDLE, access: u32, token: *mut HANDLE) -> i32;
     fn GetTokenInformation(t: HANDLE, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32, sd: *mut *mut c_void, len: *mut u32) -> i32;
+    fn GetSecurityInfo(h: HANDLE, kind: i32, what: u32, owner: *mut c_void, group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void, sd: *mut *mut c_void) -> u32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(sd: *mut c_void, revision: u32, what: u32, sddl: *mut *mut u16, len: *mut u32) -> i32;
 }
 
 #[link(name = "user32")]
