@@ -776,6 +776,14 @@ impl Drop for LedgerWatch {
     }
 }
 
+/// Is a pid whose OpenProcess failed with `err` gone? Yes for every failure but access denied (5): a LIVE process
+/// this reader may not open (a SYSTEM pool), waited for through the ledger, never taken for gone (the caller would
+/// spin). Measured 19/12/2026: an exited pid answers 6 here and 87 to a script, so no single code means gone.
+fn gone_on_open_error(err: u32) -> bool {
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    err != ERROR_ACCESS_DENIED
+}
+
 /// Blocks until one of `pids` exits OR the ledger changes (`watch`): a waiting request is woken both by a job's
 /// end and by a claim that goes away (the more important request started or gave up), the kernel wakes us
 /// (WaitForMultipleObjects), never a timer. 08/12/2026: with only a claim in the way and no job to wait for, the
@@ -783,15 +791,18 @@ impl Drop for LedgerWatch {
 /// `recheck`: memory held OUTSIDE the door, also back after this long (`OUTSIDE_RECHECK`: why).
 pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>, recheck: Option<std::time::Duration>) -> Result<(), String> {
     // 🛑 A pid already GONE is the very end this waits for (19/12/2026, CI door case 12 hung on Linux, same shape
-    //    here): OpenProcess on an exited process fails with ERROR_INVALID_PARAMETER; dropped in silence, the wait
-    //    would sleep on a ledger nobody changes again. Gone ⇒ back now, the caller re-decides. Access denied (5) is a
-    //    LIVE process we may not open (a SYSTEM pool): never taken for gone (that would spin).
-    const ERROR_INVALID_PARAMETER: u32 = 87;
+    //    here): dropped in silence, the wait would sleep on a ledger nobody changes again. Gone ⇒ back now, the caller
+    //    re-decides. The error is NOT one code: a script saw 87 for an exited pid, this very call saw 6 (measured
+    //    19/12, CI windows-latest red when only 87 was taken). So every failure is gone EXCEPT access denied (5): a
+    //    LIVE process we may not open (a SYSTEM pool), never taken for gone (the caller would spin on it).
     let mut hs: Vec<Owned> = Vec::with_capacity(pids.len().min(63));
     for p in pids.iter().take(63) {
-        match Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) }) {
+        // SAFETY: plain call; the error is read at once, before anything else can overwrite it.
+        let opened = Owned::new(unsafe { OpenProcess(SYNCHRONIZE, 0, *p) });
+        let err = unsafe { GetLastError() };
+        match opened {
             Some(h) => hs.push(h),
-            None if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER => return Ok(()),
+            None if gone_on_open_error(err) => return Ok(()),
             None => {}
         }
     }
@@ -814,6 +825,13 @@ pub fn wait_any_exit(pids: &[u32], watch: Option<&LedgerWatch>, recheck: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 19/12/2026: windows-latest hung when only 87 meant gone (this call answered 6). Access denied stays alive.
+    #[test]
+    fn every_open_failure_but_access_denied_is_a_gone_pid() {
+        assert!(gone_on_open_error(6) && gone_on_open_error(87));
+        assert!(!gone_on_open_error(5));
+    }
 
     /// 07/12/2026: a pool the door reserves runs as SYSTEM, OpenProcess is refused (error 5) and its whole cap
     /// was counted on top of what it held, so every request was refused and no reserve was ever written. The

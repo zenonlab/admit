@@ -1082,6 +1082,7 @@ mod gone_tests {
     /// 19/12/2026 (CI door case 12 hung 120 s on Linux): a request waiting on a job that ended BEFORE its wait began,
     /// beside a ledger nobody changes again, wakes at once: an awaited pid already gone IS the end it waits for.
     /// Sabotage: the gone pid filtered out in silence (the former code): the wait never returns, red at the bound.
+    /// Windows: red on windows-latest while only error 87 meant gone; this very call answers 6 for an exited pid.
     #[test]
     fn a_job_already_gone_wakes_the_wait_at_once() {
         let me = std::env::current_exe().unwrap();
