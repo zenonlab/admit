@@ -127,6 +127,10 @@ The owner of a yielding job looks at `hold.asked_to_yield()` in its own watch tu
 hold, and starts it again with `wait: true`: the door lets it back once the more important job is done.
 A ledger line written before ranks reads as priority 0, never asked: mixed versions stay safe.
 
+A job that ends only after another (a load probe that runs as long as its bench) MUST rank strictly below it, and
+a parent gives its own rank to what it waits for (its build), never to every child: the door cannot see that
+relation, and at equal ranks neither gives way (DESIGN.md section 12, model-checked in `spec/`).
+
 ## Cores, through the same door
 A request may declare the cores it keeps busy, `cores: Some((min, max))` (a build's job count, a render's threads).
 Under the same lock and ledger reading as the memory, it gets what fits between them: the machine's logical cores
@@ -177,3 +181,6 @@ The `door` test never hangs in silence: past 120 s it names the numbered case it
 ends red. The root + systemd ceiling job of the CI (`linux-ceiling`) can be replayed from a Windows machine:
 `forge --conf forge-linux.conf build --tests -q -p admit` builds inside the Linux distribution (target in
 memory), then the `door` binary runs as root with `ADMIT_REQUIRE_CEILING=1`.
+The waiting rules are also model-checked with TLC (`spec/Door.tla`, every configuration of 3 jobs on 1 and 2
+units): `TLA2TOOLS=<tla2tools.jar> sh spec/check.sh` (Java 11 or later; CI job `model`, TLC pinned by digest).
+Today's rules pass; each negative check, one per cause of the 2026-12-19 deadlock, MUST fail.
