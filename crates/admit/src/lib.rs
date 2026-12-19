@@ -824,7 +824,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     .enumerate()
                     .filter_map(|(i, (path, _, e))| {
                         let born = path.file_name()?.to_str().and_then(admit_decide::parse_ledger_name)?.1;
-                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, req.needs, &live_needs) })
+                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()) })
                     })
                     .collect();
                 let want = asks;

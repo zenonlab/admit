@@ -430,8 +430,14 @@ pub struct Candidate {
     pub born: u64,
     /// Measured idle (`is_idle`): stopping it loses nothing.
     pub idle: bool,
-    /// The waiting request needs it (`Request::needs` names it): never stopped for that request.
+    /// A LIVE job of the door needs it (its `.needs` mark names it): never stopped, whoever asks.
     pub needed: bool,
+    /// The WAITING request itself names it (`Request::needs`): its LAST resort, asked only when stopping every
+    /// other allowed job would not make room. 🛑 2026-12-19: an absolute ban here deadlocked the door (a build
+    /// waiting forever for the room its own idle zone held, the bench behind it 4 h). NEVER make it absolute
+    /// again: `own_need_is_a_last_resort_never_a_deadlock` replays that day. Its reason stays: while any other
+    /// plan exists, the zone is kept (18/12: a waiting build emptied its zone, then refilled it).
+    pub own: bool,
 }
 
 /// Is a job idle? `first`/`now` = (unix ms, the job's processor time in ms). `None` = not measured long enough yet
@@ -633,14 +639,14 @@ pub fn waiting_report(name: &str, want_mb: u64, waited_s: u64, refusal: &Refusal
 pub fn yield_plan(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64, priority: u8, candidates: &[Candidate]) -> Option<Vec<usize>> {
     let mut left = left_mb?;
     // Asked: a job that yields and matters less, OR (DESIGN.md section 12) a job measured idle that accepts to be
-    // stopped when idle, whatever its rank; never one the request needs. Idle ones first (nothing is lost), then
-    // the least important, then the youngest.
+    // stopped when idle, whatever its rank; never one a live job needs. The request's OWN needs come last of all
+    // (`Candidate::own`); then idle ones first (nothing is lost), then the least important, then the youngest.
     let idle = |c: &Candidate| c.rank.idle_stop && c.idle;
     let mut order: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| !c.needed && c.held < held.len() && (idle(c) || (c.rank.yields && c.rank.priority < priority)))
         .collect();
-    order.sort_by(|a, b| idle(b).cmp(&idle(a)).then(a.rank.priority.cmp(&b.rank.priority)).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
+    order.sort_by(|a, b| a.own.cmp(&b.own).then(idle(b).cmp(&idle(a))).then(a.rank.priority.cmp(&b.rank.priority)).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
     let mut gone = vec![false; held.len()];
     let mut chosen = Vec::new();
     for c in order {
@@ -991,13 +997,13 @@ mod idle_tests {
     fn an_idle_job_that_accepts_it_is_stopped_whatever_its_rank_and_a_needed_one_never() {
         let i = Rank { priority: 2, yields: true, idle_stop: true };
         let busy = Rank { priority: 0, yields: true, idle_stop: false };
-        let c = |held, rank, idle, needed| Candidate { held, rank, born: held as u64, idle, needed };
+        let c = |held, rank, idle, needed| Candidate { held, rank, born: held as u64, idle, needed, own: false };
         // A rank-2 idle VM goes for a rank-0 request; the busy build (rank 0, not less than 0) stays.
         let plan = yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, true, false), c(1, busy, false, false)]);
         assert_eq!(plan, Some(vec![0]));
         // The same VM measured BUSY: nothing to ask, the request waits for it.
         assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, false, false), c(1, busy, false, false)]), None);
-        // Idle but NEEDED by the request: never stopped for it.
+        // Idle but NEEDED by a live job: never stopped, whoever asks.
         assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, true, true)]), None);
         // Idle but never accepted to be stopped (no `i`): kept.
         let plain = Rank { priority: 0, yields: false, idle_stop: false };
@@ -1005,6 +1011,87 @@ mod idle_tests {
         // Idle first, before a less important busy job that yields: nothing is lost.
         let low = Rank { priority: 0, yields: true, idle_stop: false };
         assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 2, &[c(1, low, false, false), c(0, i, true, false)]), Some(vec![0]));
+    }
+
+    /// 🛑 2026-12-19, replayed: the coquille build (rank 1, 5 606 MB) waited 4 h. Its own idle zone lease (4 397 MB)
+    /// was banned from stopping, the foreign load (rank 1, busy) never yields to an equal: nothing could move.
+    #[test]
+    fn own_need_is_a_last_resort_never_a_deadlock() {
+        let h = |name: &str, max_mb: u64, used_mb: Option<u64>| Held { name: name.into(), max_mb, used_mb };
+        let zone = Rank { priority: 0, yields: false, idle_stop: true };
+        let probe = Rank { priority: 1, yields: true, idle_stop: false };
+        let held = [h("coquille build zone", 4_397, Some(4_397)), h("foreign load probe", 2_983, Some(2))];
+        let z = Candidate { held: 0, rank: zone, born: 1, idle: true, needed: false, own: true };
+        let p = Candidate { held: 1, rank: probe, born: 2, idle: false, needed: false, own: false };
+        assert!(admit(Some(8_066), &held, 3_072, 5_606).is_err(), "the day's numbers: it did not fit");
+        assert_eq!(yield_plan(Some(8_066), &held, 3_072, 5_606, 1, &[z, p]), Some(vec![0]), "its own zone goes, last resort");
+        // The reason of the rule stays: another job that frees enough goes INSTEAD of the request's own zone.
+        let other = Candidate { held: 2, rank: zone, born: 3, idle: true, needed: false, own: false };
+        let held3 = [held[0].clone(), held[1].clone(), h("idle VM", 4_000, Some(4_000))];
+        assert_eq!(yield_plan(Some(8_066), &held3, 3_072, 5_606, 1, &[z, p, other]), Some(vec![2]));
+        // Needed by a LIVE job: still never stopped (a running chain's disk).
+        let zl = Candidate { needed: true, ..z };
+        assert_eq!(yield_plan(Some(8_066), &held, 3_072, 5_606, 1, &[zl, p]), None);
+    }
+
+    /// THE CLASS « a door rule leaves a request waiting while a plan exists » (2026-12-19). Oracle = brute force
+    /// over every subset of the jobs the CONTRACT allows to stop (DESIGN.md section 12, written here from the
+    /// contract, never from `yield_plan`): idle and accepting it, or yielding and less important; never one a
+    /// live job needs. 🛑 Any future rule that filters, orders or bans candidates MUST keep these four true:
+    /// a plan exists ⇒ `Some`; the plan fits; never a needed job; the request's own needs only when no plan
+    /// without them exists.
+    #[test]
+    fn a_waiting_request_gets_a_plan_whenever_one_exists() {
+        let h = |name: &str, max_mb: u64, used_mb: Option<u64>| Held { name: name.into(), max_mb, used_mb };
+        let mut seed: u64 = 0x2026_1219;
+        let mut next = |m: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % m
+        };
+        for _ in 0..4_000 {
+            let n = 1 + next(5) as usize;
+            let held: Vec<Held> = (0..n)
+                .map(|i| {
+                    let max = 100 + next(5_000);
+                    h(&format!("j{i}"), max, Some(next(max + 1)))
+                })
+                .collect();
+            let cands: Vec<Candidate> = (0..n)
+                .map(|i| Candidate {
+                    held: i,
+                    rank: Rank { priority: next(3) as u8, yields: next(2) == 0, idle_stop: next(2) == 0 },
+                    born: next(1_000),
+                    idle: next(2) == 0,
+                    needed: next(4) == 0,
+                    own: next(3) == 0,
+                })
+                .collect();
+            let (left, floor, want, prio) = (next(12_000), next(3_000), 1 + next(8_000), next(3) as u8);
+            let allowed = |c: &Candidate| !c.needed && ((c.rank.idle_stop && c.idle) || (c.rank.yields && c.rank.priority < prio));
+            let fits = |gone: &[usize]| {
+                let freed: u64 = gone.iter().map(|&i| held[i].used_mb.unwrap_or(0)).sum();
+                let rest: Vec<Held> = (0..n).filter(|i| !gone.contains(i)).map(|i| held[i].clone()).collect();
+                admit(Some(left + freed), &rest, floor, want).is_ok()
+            };
+            let exists = |no_own: bool| {
+                let pool: Vec<usize> = cands.iter().filter(|c| allowed(c) && !(no_own && c.own)).map(|c| c.held).collect();
+                (1u32..1 << pool.len()).any(|m| fits(&pool.iter().enumerate().filter(|(b, _)| m >> b & 1 == 1).map(|(_, &i)| i).collect::<Vec<_>>()))
+            };
+            if fits(&[]) {
+                continue;
+            }
+            let plan = yield_plan(Some(left), &held, floor, want, prio, &cands);
+            match plan {
+                None => assert!(!exists(false), "a plan exists but the request waits forever: {held:?} {cands:?} left {left} floor {floor} want {want} prio {prio}"),
+                Some(p) => {
+                    assert!(fits(&p), "the plan does not make room: {p:?}");
+                    assert!(p.iter().all(|&i| allowed(&cands[i])), "the plan stops a job the contract protects: {p:?} {cands:?}");
+                    if exists(true) {
+                        assert!(p.iter().all(|&i| !cands[i].own), "its own need stopped while another plan exists: {p:?} {cands:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1261,9 +1348,9 @@ mod tests {
         // (used 0, never yields), the floor 1 000.
         let held = [h("old build", 3_000, Some(1_000)), h("young build", 3_000, Some(500)), h("render", 2_000, Some(0))];
         let c = [
-            Candidate { held: 0, rank: r(1, true), born: 10, idle: false, needed: false },
-            Candidate { held: 1, rank: r(1, true), born: 20, idle: false, needed: false },
-            Candidate { held: 2, rank: r(0, false), born: 5, idle: false, needed: false },
+            Candidate { held: 0, rank: r(1, true), born: 10, idle: false, needed: false, own: false },
+            Candidate { held: 1, rank: r(1, true), born: 20, idle: false, needed: false, own: false },
+            Candidate { held: 2, rank: r(0, false), born: 5, idle: false, needed: false, own: false },
         ];
         // An AI answer (priority 2) of 2 000: stopping the young build alone frees 500 + 2 500: enough.
         assert!(admit(Some(8_000), &held, 1_000, 2_000).is_err());
@@ -1276,7 +1363,7 @@ mod tests {
         assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 1, &c), None);
         assert_eq!(yield_plan(None, &held, 1_000, 2_000, 2, &c), None);
         // The least important goes first, whatever its age.
-        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1, idle: false, needed: false }, Candidate { held: 1, rank: r(1, true), born: 99, idle: false, needed: false }];
+        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1, idle: false, needed: false, own: false }, Candidate { held: 1, rank: r(1, true), born: 99, idle: false, needed: false, own: false }];
         assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 2, &c2), Some(vec![0]));
     }
 

@@ -884,7 +884,11 @@ unsafe extern "system" {
     fn GetTokenInformation(t: HANDLE, class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn EqualSid(a: *mut c_void, b: *mut c_void) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32, sd: *mut *mut c_void, len: *mut u32) -> i32;
+    // Read back only by the test that checks the lock's DACL: outside tests they would be dead code, and the
+    // public CI builds with `-D warnings` (2026-12-19: Windows job red on exactly these two).
+    #[cfg(test)]
     fn GetSecurityInfo(h: HANDLE, kind: i32, what: u32, owner: *mut c_void, group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void, sd: *mut *mut c_void) -> u32;
+    #[cfg(test)]
     fn ConvertSecurityDescriptorToStringSecurityDescriptorW(sd: *mut c_void, revision: u32, what: u32, sddl: *mut *mut u16, len: *mut u32) -> i32;
 }
 
