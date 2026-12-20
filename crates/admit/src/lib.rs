@@ -401,6 +401,33 @@ pub fn settings() -> Result<Settings, Error> {
     }
 }
 
+/// The kernel's watch on the ledger, set BEFORE its owner looks: a change written after `new` (an ask to give way
+/// is a ledger write) is never missed, even one written before `wait`. 🛑 NEVER a fixed look again (2026-12-20: a
+/// job looked once a second, a bench copy of rank 2 waited 568 ms for a compilation to give way).
+pub struct LedgerWake(Option<os::LedgerWatch>);
+
+impl LedgerWake {
+    pub fn new() -> LedgerWake {
+        LedgerWake::in_dir(&ledger_dir())
+    }
+
+    fn in_dir(dir: &Path) -> LedgerWake {
+        LedgerWake(os::LedgerWatch::new(dir))
+    }
+
+    /// Blocks until the ledger changed since `new`, one of `pids` ends, or `most` passes (only the safety net
+    /// for a watch the system could not give).
+    pub fn wait(&self, pids: &[u32], most: std::time::Duration) {
+        let _ = os::wait_any_exit(pids, self.0.as_ref(), Some(most));
+    }
+}
+
+impl Default for LedgerWake {
+    fn default() -> Self {
+        LedgerWake::new()
+    }
+}
+
 /// The ledger folder: `ADMIT_LEDGER`, else Windows `%ProgramData%\admit\ledger`, Linux `/dev/shm/admit`
 /// (memory, shared by every user), macOS `/tmp/admit`.
 pub fn ledger_dir() -> PathBuf {
@@ -1173,5 +1200,31 @@ mod gone_tests {
         let r = rx.recv_timeout(std::time::Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(r, Ok(Ok(()))), "a wait on a job already gone never woke: {r:?}");
+    }
+    /// 2026-12-20: an ask to give way was seen at a once-a-second look (568 ms waited by a bench copy). A ledger
+    /// write wakes the wait at once, even one written between the watch and the wait (no gap to miss it in).
+    #[test]
+    fn a_ledger_write_wakes_the_owner_at_once_never_a_fixed_look() {
+        let dir = std::env::temp_dir().join(format!("admit-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = std::time::Duration::from_secs(20);
+        let early = super::LedgerWake::in_dir(&dir);
+        std::fs::write(dir.join("1-1.yield"), "2-2 asker").unwrap();
+        let t = std::time::Instant::now();
+        early.wait(&[], long);
+        // DECLARED bound: the wake is immediate; 5 s only tells it from the 20 s safety net.
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "a write before the wait was missed");
+        let late = super::LedgerWake::in_dir(&dir);
+        let d = dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200)); // DECLARED time: the write comes during the wait
+            std::fs::write(d.join("3-3.yield"), "4-4 asker").unwrap();
+        });
+        let t = std::time::Instant::now();
+        late.wait(&[], long);
+        let took = t.elapsed();
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took < std::time::Duration::from_secs(5), "a ledger write did not wake the wait: {took:?}");
     }
 }

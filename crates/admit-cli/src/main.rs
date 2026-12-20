@@ -35,8 +35,8 @@ const REFUSED: u8 = 4;
 /// Stopped because idle and its room was asked for (`--stops-when-idle`): not a failure of the command.
 const IDLE_STOPPED: u8 = 5;
 const USAGE: u8 = 2;
-/// How often a yielding command's owner (this program) looks whether it is asked to give way: the same
-/// watch turn as forge's. The only timer here (asked vs not asked is not a kernel event).
+/// The safety net of a yielding command's owner (this program): it is WOKEN by the kernel when asked to give way
+/// (`admit::LedgerWake`); this turn only reads a learned peak and covers a watch the system refused.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// Restarts of a learned job that failed AT its ceiling (each one asks half again): 2 GB grows past 10 GB in 4.
 const AGAIN_MAX: u32 = 4;
@@ -251,14 +251,23 @@ fn run(a: &Args) -> ExitCode {
         // The kernel says when the command ends (a waiting thread); the main thread looks for an ask each turn.
         let pid = child.id();
         let (tx, rx) = mpsc::channel();
+        // The ask to give way is a ledger write: a watching thread wakes this loop at once (`None`), never a
+        // fixed look (2026-12-20: a bench copy of rank 2 waited 568 ms behind a once-a-second look).
+        let wake = tx.clone();
+        std::thread::spawn(move || loop {
+            admit::LedgerWake::new().wait(&[], WATCH_EVERY);
+            if wake.send(None).is_err() {
+                break;
+            }
+        });
         let waiter = std::thread::spawn(move || {
             let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-            let _ = tx.send(code);
+            let _ = tx.send(Some(code));
             child
         });
         loop {
             match rx.recv_timeout(WATCH_EVERY) {
-                Ok(code) => {
+                Ok(Some(code)) => {
                     if a.learn {
                         look(&hold, &mut peak, &mut hit);
                     }
@@ -292,7 +301,7 @@ fn run(a: &Args) -> ExitCode {
                     return ExitCode::from(u8::try_from(code).unwrap_or(1));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return ExitCode::from(1),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+                Ok(None) | Err(mpsc::RecvTimeoutError::Timeout) => {
                     if a.learn {
                         look(&hold, &mut peak, &mut hit);
                     }
@@ -409,6 +418,8 @@ fn hold(args: &[String]) -> ExitCode {
     };
     eprintln!("admit: lease {name} holds {mb} MB");
     loop {
+        // Set BEFORE the look: an ask written in between still wakes the wait below.
+        let wake = admit::LedgerWake::new();
         if let Ok(Some(_)) = child.try_wait() {
             eprintln!("admit: lease {name}: its keeper ended, lease gone");
             return ExitCode::from(1);
@@ -427,7 +438,8 @@ fn hold(args: &[String]) -> ExitCode {
             let _ = child.wait();
             return ExitCode::SUCCESS;
         }
-        std::thread::sleep(WATCH_EVERY);
+        // Woken by the kernel: its keeper ending, or the ledger changing (an ask is a ledger write).
+        wake.wait(&[child.id()], WATCH_EVERY);
     }
 }
 

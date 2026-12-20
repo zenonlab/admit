@@ -127,7 +127,8 @@ A waiting request that does not fit:
   job that gave way nor a newcomer takes the room first (equal priorities queue on the kernel's wake-ups);
 - starts on the kernel's wake-up once room is there, and withdraws its asks if room came without them.
 
-The owner of a yielding job looks at `hold.asked_to_yield()` in its own watch turn, stops the job, drops the
+The owner of a yielding job is WOKEN when asked (`admit::LedgerWake`: an ask is a ledger write, the kernel
+signals it; never a fixed look), reads `hold.asked_to_yield()`, stops the job, drops the
 hold, and starts it again with `wait: true`: the door lets it back once the more important job is done.
 A ledger line written before ranks reads as priority 0, never asked: mixed versions stay safe.
 
