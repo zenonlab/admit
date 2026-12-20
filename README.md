@@ -83,7 +83,8 @@ macOS none); bad usage = 2. With `--yields`, a more important job's ask stops th
 whole tree and admit starts it again once the door lets it back: the caller sees one run. `--no-window`
 (Windows) starts it without a console. `--wsl-unit <distro>/<unit>`: see `wsl_unit` above. `status` prints memory left, the floor and every holder. `jobs` prints
 one line per running job, `<pid> TAB <priority> TAB <yields y|n> TAB <age s|-> TAB <name>` (a stable form for tools: a
-coding-agent hook names development work left running), only those below priority P with `--below P`.
+coding-agent hook names development work left running), only those below priority P with `--below P`; a lease is
+memory declared, no work running: `status` shows it, `jobs` never lists it.
 
 ## Learned size: no number written by hand
 `--learn --name N` runs ANY program (a render, a converter, a test suite) without a size written by a human:

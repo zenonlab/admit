@@ -538,6 +538,8 @@ pub struct Running {
     pub age_s: Option<u64>,
     /// Cores it was given; `None` = undeclared (counted by the door as none).
     pub cores: Option<u32>,
+    /// A LEASE (`admit hold`): memory declared, held outside any process, no work running.
+    pub lease: bool,
 }
 
 /// The jobs running through the door now (dead entries removed), oldest pid first.
@@ -551,6 +553,7 @@ pub fn running() -> Vec<Running> {
             yields: e.rank.yields,
             age_s: fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()),
             cores: e.cores,
+            lease: lease_mark(&path).exists(),
         })
         .collect()
 }

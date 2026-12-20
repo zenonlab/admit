@@ -243,6 +243,8 @@ fn a_lease_whose_release_fails_stays_held() {
         false
     };
     assert!(until("holds 2000 MB"), "lease not registered: {}", said());
+    let jobs = String::from_utf8(admit(&base).arg("jobs").output().unwrap().stdout).unwrap();
+    assert!(!jobs.contains("disk"), "a lease listed as running work: {jobs}");
     // Fits only once the lease's 2000 MB come back: the lease (rank 0) is asked by this rank 2 request.
     let asker_max = (left + 1_000).to_string();
     let mut asker = admit(&base).args(["run", "--name", "asker", "--priority", "2", "--max", &asker_max, "--"]).args(role_args(&me)).env(ROLE, "exit:0").stderr(Stdio::null()).spawn().unwrap();

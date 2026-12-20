@@ -115,6 +115,13 @@ pub fn admit_request(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb
     admit(left_mb, held, floor_mb, want_mb)
 }
 
+/// Whether `admit jobs` lists a registered entry. 🛑 A LEASE is never listed: it is memory declared, no work
+/// running. 2026-12-20: the agent's end-of-turn reminder told it to stop the idle build dirs' lease as « heavy
+/// work », and the OS updates (`admit jobs` = postpone) would wait forever behind a lease that never ends.
+pub fn listed_as_work(priority: u8, below: u8, lease: bool) -> bool {
+    priority < below && !lease
+}
+
 /// What a refused request does next (2026-12-13, operator: « few memory or a lot, it works the same; only an
 /// irreducible minimum »). 🛑 A `wait: true` request is refused ONLY when waiting cannot help: the memory is
 /// unreadable, or the job plus the floor is bigger than the whole machine (RAM + swap). Everything else waits.
@@ -972,6 +979,14 @@ mod outside_tests {
     }
 
     /// 2026-12-20: the fake PC disk's lease waited for room above the floor, never registered, 5.5 GB uncounted.
+    #[test]
+    fn a_lease_is_never_listed_as_work() {
+        assert!(listed_as_work(1, 2, false));
+        assert!(!listed_as_work(1, 2, true), "a lease is memory declared, no work");
+        assert!(!listed_as_work(2, 2, false), "below means strictly below");
+        assert!(listed_as_work(254, u8::MAX, false));
+    }
+
     #[test]
     fn a_lease_is_admitted_whatever_the_room_a_job_is_not() {
         let held = [Held { name: "build".into(), max_mb: 6000, used_mb: Some(1000) }];

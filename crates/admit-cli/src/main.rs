@@ -343,7 +343,8 @@ fn status() -> ExitCode {
 }
 
 /// `admit jobs [--below P]`: one line per running job, `<pid>\t<priority>\t<yields y|n>\t<age s|->\t<name>`
-/// (a stable form other tools read), only those of priority below P when asked. Exit 0 always.
+/// (a stable form other tools read), only those of priority below P when asked. Exit 0 always. A lease is no job
+/// (`admit::decide::listed_as_work`): `admit status` shows it.
 fn jobs(args: &[String]) -> ExitCode {
     let below = match args {
         [] => u8::MAX,
@@ -353,7 +354,7 @@ fn jobs(args: &[String]) -> ExitCode {
         },
         _ => return bad_jobs(),
     };
-    for j in admit::running().into_iter().filter(|j| j.priority < below) {
+    for j in admit::running().into_iter().filter(|j| admit::decide::listed_as_work(j.priority, below, j.lease)) {
         let age = j.age_s.map_or("-".to_string(), |a| a.to_string());
         println!("{}\t{}\t{}\t{age}\t{}", j.pid, j.priority, if j.yields { 'y' } else { 'n' }, j.name);
     }
