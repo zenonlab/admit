@@ -44,6 +44,8 @@ pub struct Refusal {
     /// read only when refusing. ⚠️ NEVER dropped from the line: 2026-12-13, a build refused with « 0 MB others
     /// may still take » named no one, and the 7 GB that were missing could no longer be measured afterwards.
     pub outside: Vec<(String, u64)>,
+    /// Set when a waiting request reached `wait-limit-s` and gave up (the Trinity, rule 3): said FIRST on the line.
+    pub gave_up_after_s: Option<u64>,
 }
 
 /// The `n` biggest programs, each name summed over its processes (11 browser processes are one program),
@@ -64,6 +66,9 @@ pub fn biggest_by_name(processes: Vec<(String, u64)>, n: usize) -> Vec<(String, 
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(s) = self.gave_up_after_s {
+            write!(f, "{GAVE_UP}{s} s of waiting (wait-limit-s: never an endless wait): ")?;
+        }
         match self.left_mb {
             None => write!(f, "memory left unreadable on this machine: nothing starts without proof it fits")?,
             Some(l) => write!(
@@ -94,7 +99,7 @@ pub fn admit(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64) -
             let mut b: Vec<(String, u64)> = held.iter().map(|h| (h.name.clone(), h.may_grow_mb())).filter(|(_, m)| *m > 0).collect();
             b.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
             b.truncate(3);
-            Err(Refusal { left_mb, held_mb, want_mb, floor_mb, biggest: b, outside: Vec::new() })
+            Err(Refusal { left_mb, held_mb, want_mb, floor_mb, biggest: b, outside: Vec::new(), gave_up_after_s: None })
         }
     }
 }
@@ -159,6 +164,11 @@ pub struct Settings {
     /// A waiting request says what it waits for and who holds the room every this many seconds
     /// (`wait-report-s`, default 60; 0 = never). Never a silent wait (2026-12-17: 25 minutes without a word).
     pub wait_report_s: u64,
+    /// THE TRINITY, rule 3 (2026-12-20): a request never waits longer than this (`wait-limit-s`, default 600, never 0).
+    /// Past it the WAITER gives up, named, and keeps nothing (its claim goes): whoever holds the room keeps it. Paid:
+    /// 18 min (12-07), 45 min and 3 h (12-19) of waits nobody ended. ⚠️ Only the code holds the default: older pinned
+    /// readers refuse an unknown key, so the machine file names it only once every reader knows it.
+    pub wait_limit_s: u64,
     /// `idle-stop no` turns the idle stop off for the whole machine (a job's own opt-in is then ignored): the
     /// human keeps every job running and waits instead. Default yes.
     pub idle_stop: bool,
@@ -192,6 +202,22 @@ pub const DEFAULT_IDLE_WINDOW_S: u64 = 60;
 pub const DEFAULT_IDLE_BUSY_PCT: u64 = 2;
 /// A waiting request reports once a minute.
 pub const DEFAULT_WAIT_REPORT_S: u64 = 60;
+/// A waiting request gives up after 10 minutes: CHOSEN, not measured (the longest legitimate wait was never
+/// measured), far under the waits nobody ended (18 min, 45 min, 3 h); a caller with more time sets the key.
+pub const DEFAULT_WAIT_LIMIT_S: u64 = 600;
+/// The words that open every give-up line, memory or cores, here and in every program that waits on its own (forge):
+/// a caller tells « the machine was busy » from « refused » by them alone. ⚠️ ONE copy: read it, never retype it.
+pub const GAVE_UP: &str = "gave up after ";
+
+/// THE TRINITY, rule 3: has a request that began waiting `waited_ms` ago reached its limit? Then it gives up.
+pub fn wait_over(limit_s: u64, waited_ms: u128) -> bool {
+    waited_ms >= u128::from(limit_s) * 1000
+}
+
+/// How long until the limit (ms, 0 once reached): the wait wakes then, from the kernel's timer, never a poll.
+pub fn until_limit_ms(limit_s: u64, waited_ms: u128) -> u64 {
+    u64::try_from((u128::from(limit_s) * 1000).saturating_sub(waited_ms)).unwrap_or(u64::MAX)
+}
 
 /// A learned job's first ceiling when the machine file says nothing: 2 GB, enough for most renders and
 /// builds; a job that needs more hits it once and learns (`learned_after`).
@@ -208,6 +234,7 @@ impl Default for Settings {
             idle_window_s: DEFAULT_IDLE_WINDOW_S,
             idle_busy_pct: DEFAULT_IDLE_BUSY_PCT,
             wait_report_s: DEFAULT_WAIT_REPORT_S,
+            wait_limit_s: DEFAULT_WAIT_LIMIT_S,
             idle_stop: true,
             backfill: true,
         }
@@ -220,14 +247,14 @@ impl Default for Settings {
 /// never a default (a typo would otherwise silently drop a reserve).
 /// The machine file's own keys; with `plan::POLICY_KEYS`, every key the file accepts. ⚠️ ONE list: the parser's
 /// refusal names them from here and `docs_tests` holds DESIGN.md and README.md to it.
-pub const MACHINE_KEYS: [&str; 9] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores", "idle-window-s", "idle-busy-pct", "wait-report-s", "idle-stop", "backfill"];
+pub const MACHINE_KEYS: [&str; 10] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores", "idle-window-s", "idle-busy-pct", "wait-report-s", "idle-stop", "backfill", "wait-limit-s"];
 
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     let mut floor_seen = false;
     let mut learn_seen = false;
     let mut cores_seen = false;
-    let mut once = [false; 5];
+    let mut once = [false; 6];
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -265,12 +292,13 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 *slot = on;
                 *seen = true;
             }
-            [k @ ("idle-window-s" | "idle-busy-pct" | "wait-report-s"), v] => {
+            [k @ ("idle-window-s" | "idle-busy-pct" | "wait-report-s" | "wait-limit-s"), v] => {
                 let n = v.parse::<u64>().map_err(|_| format!("line {}: « {v} » is not a number", i + 1))?;
                 let (slot, seen) = match *k {
                     "idle-window-s" => (&mut s.idle_window_s, &mut once[0]),
                     "idle-busy-pct" => (&mut s.idle_busy_pct, &mut once[1]),
-                    _ => (&mut s.wait_report_s, &mut once[2]),
+                    "wait-report-s" => (&mut s.wait_report_s, &mut once[2]),
+                    _ => (&mut s.wait_limit_s, &mut once[5]),
                 };
                 if *seen {
                     return Err(format!("line {}: {k} given twice", i + 1));
@@ -280,6 +308,9 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 }
                 if *k == "idle-busy-pct" && n > 100 {
                     return Err(format!("line {}: idle-busy-pct is a share of one core, 0 to 100", i + 1));
+                }
+                if *k == "wait-limit-s" && n == 0 {
+                    return Err(format!("line {}: wait-limit-s 0 would be an endless wait, never allowed", i + 1));
                 }
                 *slot = n;
                 *seen = true;
@@ -1180,6 +1211,26 @@ mod idle_tests {
         let r = admit(Some(5_000), &held3(), 3_000, 4_000).unwrap_err();
         let line = waiting_report("build", 4_000, 125, &r);
         assert!(line.starts_with("admit: build (4000 MB) has waited 2 min 5 s: memory left 5000 MB"), "{line}");
+    }
+
+    /// THE TRINITY, rule 3: every wait has a limit, set by the machine file and never 0; past it the waiter gives
+    /// up and says so FIRST, before the numbers of the addition (who holds the room still named after them).
+    #[test]
+    fn a_wait_has_a_limit_and_the_waiter_gives_up_named() {
+        assert_eq!(parse_settings("").unwrap().wait_limit_s, DEFAULT_WAIT_LIMIT_S);
+        assert_eq!(parse_settings("wait-limit-s 30\n").unwrap().wait_limit_s, 30);
+        assert!(parse_settings("wait-limit-s 0\n").unwrap_err().contains("endless"));
+        assert!(parse_settings("wait-limit-s 30\nwait-limit-s 40\n").unwrap_err().contains("twice"));
+        assert!(parse_settings("wait-report-s 5\nwait-limit-s 30\n").is_ok(), "two keys, two slots");
+        assert_eq!(parse_settings("wait-report-s 5\n").unwrap().wait_limit_s, DEFAULT_WAIT_LIMIT_S, "report never sets the limit");
+        assert!(!wait_over(30, 29_999));
+        assert!(wait_over(30, 30_000));
+        assert_eq!(until_limit_ms(30, 29_000), 1_000);
+        assert_eq!(until_limit_ms(30, 31_000), 0);
+        let mut r = admit(Some(5_000), &held3(), 3_000, 4_000).unwrap_err();
+        assert_eq!(r.gave_up_after_s, None, "a refusal never says it gave up");
+        r.gave_up_after_s = Some(600);
+        assert!(r.to_string().starts_with("gave up after 600 s of waiting (wait-limit-s: never an endless wait): memory left 5000 MB"), "{r}");
     }
 
     #[test]

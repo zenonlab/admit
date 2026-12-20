@@ -158,6 +158,29 @@ fn memory_held_outside_the_door_is_waited_for_and_only_the_impossible_refused() 
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// THE TRINITY, rule 3 (2026-12-20): the same wait, under `wait-limit-s 1`, gives up: exit 4, said first, and its
+/// claim gone with it (it keeps nothing). Paid: a build waited 6 min and more for memory no job of the door held.
+#[test]
+fn a_wait_gives_up_at_its_limit_and_keeps_nothing() {
+    let Some((ram, swap, _)) = admit::machine_memory() else { return };
+    let total = ram + swap;
+    let base = std::env::temp_dir().join(format!("admit-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let me = me();
+    std::fs::write(base.join("machine.conf"), format!("floor-mb {}\nwait-limit-s 1\n", total - 64)).unwrap();
+    let began = std::time::Instant::now();
+    let o = admit(&base).args(["run", "--name", "waits", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(4), "{err}");
+    assert!(err.contains("gave up after 1 s of waiting (wait-limit-s"), "{err}");
+    // Woken by its limit, never by a later recheck: the limit is the kernel timer of the wait itself.
+    assert!(began.elapsed() < std::time::Duration::from_secs(1) + admit::OUTSIDE_RECHECK, "{:?}", began.elapsed());
+    let claims = std::fs::read_dir(base.join("ledger")).map_or(0, |d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".want")).count());
+    assert_eq!(claims, 0, "the waiter gave up but kept its claim");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// 2026-12-13: a bench step was cut at its limit while its build only waited at the door. The waiting request
 /// writes `wait <id> <ms>` to the report its caller named; refused at once, it writes nothing.
 #[test]

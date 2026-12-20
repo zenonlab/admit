@@ -713,13 +713,19 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                         if !req.wait {
                             return Err(Error::Cores(format!("{} asks at least {min} cores: jobs as important hold {held} of {usable}{who}", req.name)));
                         }
+                        // THE TRINITY, rule 3: the same limit as a wait for memory, the same words first.
+                        if admit_decide::wait_over(settings.wait_limit_s, began.elapsed().as_millis()) {
+                            let s = began.elapsed().as_secs();
+                            return Err(Error::Cores(format!("{}{s} s of waiting (wait-limit-s: never an endless wait): {} asks at least {min} cores: jobs as important hold {held} of {usable}{who}", admit_decide::GAVE_UP, req.name)));
+                        }
                         // Only jobs at least as important hold what this one waits for: their end, or a ledger change,
                         // wakes it (the kernel, never a timer).
                         let waitable: Vec<u32> = entries.iter().filter(|(_, _, e)| e.rank.priority >= req.priority).map(|(_, pid, _)| *pid).collect();
                         let watch = os::LedgerWatch::new(&dir);
                         drop(lock);
                         report.waiting();
-                        os::wait_any_exit(&waitable, watch.as_ref(), None).map_err(|e| Error::Os(format!("waiting for cores: {e}")))?;
+                        let limit = std::time::Duration::from_millis(admit_decide::until_limit_ms(settings.wait_limit_s, began.elapsed().as_millis()));
+                        os::wait_any_exit(&waitable, watch.as_ref(), Some(limit)).map_err(|e| Error::Os(format!("waiting for cores: {e}")))?;
                         continue;
                     }
                 }
@@ -791,6 +797,13 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let next = admit_decide::next(req.wait, waitable.len(), claimed, left, machine, settings.floor_mb, asks);
                 if next == admit_decide::Next::Refuse {
                     return Err(refused(refusal));
+                }
+                // THE TRINITY, rule 3 (2026-12-20): past `wait-limit-s` the WAITER gives up, named, and its claim
+                // goes with it (dropped on return): whoever holds the room keeps it. ⚠️ NEVER an endless wait.
+                if admit_decide::wait_over(settings.wait_limit_s, began.elapsed().as_millis()) {
+                    let mut r = refusal;
+                    r.gave_up_after_s = Some(began.elapsed().as_secs());
+                    return Err(refused(r));
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
                 // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
@@ -866,6 +879,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let mut recheck = outside.then_some(OUTSIDE_RECHECK);
                 // An idle job not yet decided, or the next report: woken then too (declared, DESIGN.md section 12).
                 let mut also = |d: std::time::Duration| recheck = Some(recheck.map_or(d, |r| r.min(d)));
+                also(std::time::Duration::from_millis(admit_decide::until_limit_ms(settings.wait_limit_s, began.elapsed().as_millis())));
                 if let Some(ms) = next_look {
                     also(std::time::Duration::from_millis(ms));
                 }

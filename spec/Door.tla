@@ -26,10 +26,15 @@
 (*                                                                         *)
 (* Checked: no deadlock AND Termination (every run ends). Negative checks: *)
 (* DoorOld.cfg (the rules of 19/12) MUST fail, or this proves nothing.     *)
+(*                                                                         *)
+(* Limit (the Trinity, 20/12/2026, `wait-limit-s`): a waiting request may  *)
+(* GIVE UP, keeping nothing; the holder keeps the room. DoorLimit.cfg runs   *)
+(* the FAULTY rules of 19/12 with it: every run must still end (the limit   *)
+(* alone rules out an endless wait), while DoorOld, without it, fails.      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Jobs, Cap, OwnLastResort, Strict
+CONSTANTS Jobs, Cap, OwnLastResort, Strict, Limit
 
 VARIABLES st, rank, yields, lease, needs, after
 
@@ -112,15 +117,25 @@ Yield(w) ==
          st' = [st EXCEPT ![c] = IF lease[c] THEN "gone" ELSE "wait"]
     /\ UNCHANGED <<rank, yields, lease, needs, after>>
 
+\* The Trinity (wait-limit-s): a request still waiting past its limit gives up and
+\* keeps nothing ("gone"); no holder is touched, whoever holds the room keeps it.
+GiveUp(w) ==
+    /\ Limit
+    /\ st[w] = "wait"
+    /\ st' = [st EXCEPT ![w] = "gone"]
+    /\ UNCHANGED <<rank, yields, lease, needs, after>>
+
 \* Over: no worker left waiting or running (leases may stay held).
 Over == \A j \in Jobs : ~lease[j] => st[j] \in {"done", "gone"}
 
 Rest == Over /\ UNCHANGED vars
 
-Next == \/ \E j \in Jobs : Admit(j) \/ Finish(j) \/ Yield(j)
+Next == \/ \E j \in Jobs : Admit(j) \/ Finish(j) \/ Yield(j) \/ GiveUp(j)
         \/ Rest
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+\* The limit is a clock: a request waiting again and again reaches it (strong
+\* fairness), however the other steps go. Without Limit, GiveUp is never enabled.
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next) /\ \A j \in Jobs : SF_vars(GiveUp(j))
 
 \* Liveness: every run ends with no worker left (no deadlock, no endless yield loop).
 Termination == <>Over

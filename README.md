@@ -157,6 +157,7 @@ names. Absent: a 3072 MB floor and no reserve.
     idle-stop yes                 # idle jobs that accepted it are stopped when a request waits (no = never)
     backfill yes                  # a request waiting for memory outside the door holds back no smaller one
     wait-report-s 60              # a waiting request says what it waits for (0 = never)
+    wait-limit-s 600              # a waiting request gives up past it (never 0: no endless wait)
 
 A reserved process counts its cap minus what it already holds (Windows: a process no handle opens, such as a
 VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` / `learn-first-mb` / `reserve-cores` or a

@@ -116,6 +116,7 @@ The profile is detected (RAM, battery, server), then can be chosen.
 | `idle-stop` | `yes`, `no` | stop idle jobs that accepted it when a request waits (yes; section 12) |
 | `backfill` | `yes`, `no` | a request waiting for memory outside the door holds back no smaller one (yes; section 12) |
 | `wait-report-s` | seconds, 0 = never | a waiting request says what it waits for (60; section 12) |
+| `wait-limit-s` | seconds, never 0 | a waiting request gives up past it, named, and keeps nothing (600; section 12, the Trinity: never an endless wait) |
 | `profile` | the table above | starting values |
 | `reserve-system` | `auto` or MB | the system's share |
 | `goal` | `fastest`, `quiet`, `battery` | what is optimized |
@@ -248,6 +249,7 @@ decided by the kernel's own counts (never a list of programs), and each one has 
 | A live job's entry removed by a reader that misjudged its process (2026-12-17: the fake PC lease, entry gone 28 s after it was written, its process alive; Windows' audit named a plain `admit` reader) | nothing guessed: the JOB holds its entry's LIFE LOCK (Windows: the entry opened with delete access, sharing read only, the handle duplicated into the child, so no one can delete it; Unix: flock on a file made before the spawn, inherited by the child, renamed onto the entry), released by the kernel when the job ends. Never the owner: a caller keeps its hold after the child exits. Held = alive, whatever the pid says; free or unreadable = the pid's answer (an entry older than the lock). A waiting request's claim is locked the same way by the asker itself (let go for the instant of each rewrite: the rename is what wakes waiters); a job asked to yield trusts the asker while one of its claims is held | `entry_alive`, `a_claim_lives_as_long_as_its_asker_holds_its_life_lock`, `an_entry_lives_exactly_as_long_as_its_job_holds_its_life_lock`, `a_held_life_lock_is_alive_whatever_the_pid_says` |
 | A claim nobody can satisfy blocks smaller requests | a request the door's own jobs cannot help (`door_cannot_help`) writes its claim `^<p>o`, counted by no one (backfill) | `a_claim_waiting_only_for_outside_memory_holds_back_no_one` |
 | Two requests waiting on each other's claims | the same: a hopeless claim holds nothing; a claim the door can satisfy is held only against LESS important requests (no cycle by rank) | same |
+| An endless wait | past `wait-limit-s` the waiter gives up, says so first, its claim goes; the holder keeps the room | `a_wait_gives_up_at_its_limit_and_keeps_nothing` |
 | A silent wait | every `wait-report-s`, one line: what is asked, since when, who holds the room | `a_long_wait_says_what_it_waits_for` |
 | A job busy at first then idle | the window restarts at each busy reading: idle means quiet over the LAST window | `is_idle` |
 
