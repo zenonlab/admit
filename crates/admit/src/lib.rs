@@ -811,19 +811,16 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
                 // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
-                // Idle: measured by the kernel's processor time over `idle-window-s`, for EVERY job but one a
-                // `hold-exempt` line names (DESIGN.md section 12, 2026-12-20: never the job's own consent).
+                // Idle: measured by the kernel's processor time over `idle-window-s`, for EVERY job (DESIGN.md
+                // section 12, 2026-12-20: never the job's own consent, never a job spared by name).
                 // `next_look` = when an undecided one can be decided (the wait wakes then).
                 let now = unix_ms();
                 let window_ms = settings.idle_window_s.saturating_mul(1000);
                 let mut next_look: Option<u64> = None;
-                // One step per ledger job, `None` = exempt or unreadable (never stopped as idle).
+                // One step per ledger job, `None` = unreadable (never stopped as idle).
                 let mut steps: Vec<Option<admit_decide::IdleStep>> = Vec::with_capacity(entries.len());
-                for (i, (path, _, e)) in entries.iter().enumerate() {
+                for (i, (path, _, _)) in entries.iter().enumerate() {
                     steps.push(None);
-                    if admit_decide::exempt(&e.name, &settings.hold_exempt) {
-                        continue;
-                    }
                     let step = cpu.get(i).copied().flatten().map(|c| admit_decide::idle_step(samples.get(path).copied(), (now, c), window_ms, settings.idle_busy_pct));
                     if let Some(s) = &step {
                         samples.insert(path.clone(), s.first);
@@ -834,17 +831,22 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     }
                     steps[i] = step;
                 }
-                // Needs of every LIVE job (read each turn: a needer may start or end while this request waits).
-                let live_needs: Vec<Vec<String>> =
-                    entries.iter().map(|(p, _, _)| fs::read_to_string(needs_mark(p)).map(|t| admit_decide::parse_needs(&t)).unwrap_or_default()).collect();
+                // Needs of every LIVE job (read each turn: a needer may start or end while this request waits); a
+                // needer held past `hold-limit-s` protects nothing more (admit_decide::claims).
+                let live_needs: Vec<Vec<String>> = entries
+                    .iter()
+                    .map(|(p, _, _)| {
+                        let needs = fs::read_to_string(needs_mark(p)).map(|t| admit_decide::parse_needs(&t)).unwrap_or_default();
+                        admit_decide::claims(needs, admit_decide::overtime(settings.hold_limit_s, held_ms(p)))
+                    })
+                    .collect();
                 let candidates: Vec<admit_decide::Candidate> = entries
                     .iter()
                     .enumerate()
                     .filter_map(|(i, (path, _, e))| {
                         let born = path.file_name()?.to_str().and_then(admit_decide::parse_ledger_name)?.1;
                         let overtime = admit_decide::overtime(settings.hold_limit_s, held_ms(path));
-                        let exempt = admit_decide::exempt(&e.name, &settings.hold_exempt);
-                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()), overtime, exempt })
+                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()), overtime })
                     })
                     .collect();
                 let want = asks;
@@ -875,7 +877,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     }
                 }
                 // The first job to become overtime: the wait wakes then (never sleeps past a stoppable job).
-                let next_over = entries.iter().filter(|(_, _, e)| !admit_decide::exempt(&e.name, &settings.hold_exempt)).filter_map(|(p, _, _)| admit_decide::until_overtime(settings.hold_limit_s, held_ms(p))).min();
+                let next_over = entries.iter().filter_map(|(p, _, _)| admit_decide::until_overtime(settings.hold_limit_s, held_ms(p))).min();
                 // BACKFILL (DESIGN.md section 12): waiting only for memory OUTSIDE the door, this claim holds back no
                 // smaller request that fits now. Rewritten only when that changes (every write wakes every waiter).
                 let outside_only = settings.backfill && admit_decide::door_cannot_help(left, &door_held, settings.floor_mb, want);

@@ -154,12 +154,11 @@ names. Absent: a 3072 MB floor and no reserve.
     reserve-cores 2               # cores never given to a job of the door (default 0)
     idle-window-s 60              # a job quiet this long ...
     idle-busy-pct 2               # ... under this share of one core is idle (DESIGN.md section 12)
-    idle-stop yes                 # idle jobs are stopped when a request waits (no is refused: use hold-exempt)
+    idle-stop yes                 # idle jobs are stopped when a request waits (no is refused, no job spared by name)
     backfill yes                  # a request waiting for memory outside the door holds back no smaller one
     wait-report-s 60              # a waiting request says what it waits for (0 = never)
     wait-limit-s 600              # a waiting request gives up past it (never 0: no endless wait)
     hold-limit-s 3600             # a job held longer may be stopped by any waiting request (never 0)
-    hold-exempt NAME -- REASON    # the one way out of the idle and overtime stops: that job, its reason
 
 A reserved process counts its cap minus what it already holds (Windows: a process no handle opens, such as a
 VM or a RAM disk running as SYSTEM, is read through the Process performance counters). An unknown key, a repeated `floor-mb` / `learn-first-mb` / `reserve-cores` or a
@@ -169,8 +168,8 @@ bad number is refused by name, never defaulted.
 Nothing holds the room forever: ANY job that used under `idle-busy-pct` of one core over `idle-window-s` (the
 kernel's processor time of its job object or scope), or that has held its entry longer than `hold-limit-s`, is
 asked to stop by any waiting request, whatever its rank and without its consent; past `yield-grace` the waiting
-request stops it through the kernel. Only a `hold-exempt NAME -- REASON` line spares a job, and no live job's
-`--needs` is ever overridden. It is spared too while ANY live job `--needs` it (a job's needs are written beside its ledger entry; the waiting request's own needs go last, only when nothing else makes room); `admit run` then exits 5 and the owner starts it again when needed.
+request stops it through the kernel. No job is ever spared by name (`hold-exempt` is refused), only the stops the
+room needs are made, and no live job's `--needs` is ever overridden. It is spared while ANY live job `--needs` it (a job's needs are written beside its ledger entry; the waiting request's own needs go last, only when nothing else makes room); `admit run` then exits 5 and the owner starts it again when needed.
 `admit hold` registers a lease: memory held outside any process, counted as held, released by its own command
 when asked. A request only memory outside the door can satisfy holds back no smaller one (`backfill`). A wait
 reports itself every `wait-report-s`. Every automation has its key; DESIGN.md section 12.

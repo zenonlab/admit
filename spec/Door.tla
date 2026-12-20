@@ -38,7 +38,7 @@
 (* any held worker, idle or overtime, whatever its rank and consent, is    *)
 (* stoppable; one that never promised to restart goes for good. Assumed:  *)
 (* a finite worker finishes once it runs (strong fairness: it finishes    *)
-(* within hold-limit-s, or a `hold-exempt` line names it).                *)
+(* within hold-limit-s; no worker is ever spared by name).              *)
 (* DoorHoldForever.cfg (no Reclaim, no Limit) MUST fail: an endless worker *)
 (* that never yields keeps a request waiting forever.                     *)
 (***************************************************************************)
