@@ -104,6 +104,17 @@ pub fn admit(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64) -
     }
 }
 
+/// The door's answer to one request. 🛑 A LEASE is admitted whatever the room: its memory is ALREADY taken (a disk
+/// image in a RAM disk), so waiting frees nothing, and until it is registered the door counts none of it.
+/// 2026-12-20: a 5.5 GB disk lease declared right after a 10 GB install waited, silent, for room above the floor
+/// (`admit` with 0 MB asked still demands the floor); its owner gave up and the disk stayed uncounted.
+pub fn admit_request(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64, lease: bool) -> Result<(), Refusal> {
+    if lease {
+        return Ok(());
+    }
+    admit(left_mb, held, floor_mb, want_mb)
+}
+
 /// What a refused request does next (2026-12-13, operator: « few memory or a lot, it works the same; only an
 /// irreducible minimum »). 🛑 A `wait: true` request is refused ONLY when waiting cannot help: the memory is
 /// unreadable, or the job plus the floor is bigger than the whole machine (RAM + swap). Everything else waits.
@@ -958,6 +969,17 @@ mod outside_tests {
         assert_eq!(n(true, 0, false, Some(1), Some(5672), 2600), Next::WaitForMemory, "exactly the machine: still fits");
         assert_eq!(n(true, 0, false, Some(1), Some(5671), 2600), Next::Refuse, "bigger than the machine: never fits");
         assert_eq!(n(true, 0, false, Some(1), Some(1), u64::MAX), Next::Refuse, "never wraps");
+    }
+
+    /// 2026-12-20: the fake PC disk's lease waited for room above the floor, never registered, 5.5 GB uncounted.
+    #[test]
+    fn a_lease_is_admitted_whatever_the_room_a_job_is_not() {
+        let held = [Held { name: "build".into(), max_mb: 6000, used_mb: Some(1000) }];
+        assert!(admit_request(Some(1341), &held, 3072, 0, true).is_ok(), "a lease: its memory is already taken");
+        assert!(admit_request(None, &[], 3072, 5476, true).is_ok(), "memory unreadable: a lease is still counted");
+        assert!(admit_request(Some(1341), &held, 3072, 0, false).is_err(), "a job asking nothing still needs the floor");
+        assert!(admit_request(Some(8073), &held, 3072, 1, false).is_ok(), "a job that fits");
+        assert!(admit_request(Some(8072), &held, 3072, 1, false).is_err(), "one MB short");
     }
 
     #[test]

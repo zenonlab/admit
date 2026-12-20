@@ -774,9 +774,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(room, &held, settings.floor_mb, min, req.max_mb));
         let sized = Request { max_mb: want, cores: given.map(|n| (n, n)), ..req.clone() };
         let req = &sized;
-        // A lease asks no room: its memory is already out of « memory left » (only registered, under the lock).
+        // A lease asks no room and is admitted whatever the room (`admit_request`): its memory is already taken.
         let asks = if req.lease { 0 } else { req.max_mb.saturating_add(req.beside_mb) };
-        match admit_decide::admit(left, &held, settings.floor_mb, asks) {
+        match admit_decide::admit_request(left, &held, settings.floor_mb, asks, req.lease) {
             Ok(()) => {
                 let (mut cmd, plan) = os::command(req, program.as_ref());
                 (configure.take().expect("configure used once"))(&mut cmd);
