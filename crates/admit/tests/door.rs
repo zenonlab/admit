@@ -111,6 +111,21 @@ fn outer_class() -> u32 {
     0
 }
 
+/// The owner's watch, as `admit run` and forge do it: woken by a ledger write (an ask IS one), never a fixed look;
+/// bounded by `most` (a test never hangs). The wake is set BEFORE the look, so a write between them is never lost.
+fn asked_within(hold: &admit::Hold, most: std::time::Duration) -> Option<String> {
+    let until = std::time::Instant::now() + most;
+    loop {
+        let wake = admit::LedgerWake::new();
+        let who = hold.asked_to_yield();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if who.is_some() || left.is_zero() {
+            return who;
+        }
+        wake.wait(&[], left);
+    }
+}
+
 fn child(role: &str) -> impl FnOnce(&mut Command) + use<> {
     let role = role.to_string();
     move |c: &mut Command| {
@@ -283,15 +298,7 @@ fn door() {
     let left = admit::memory_left_mb().unwrap();
     let owner = std::thread::spawn(move || {
         let me = std::env::current_exe().unwrap();
-        // The owner's watch turn (forge looks every second); bounded, a test never hangs.
-        let mut who = None;
-        for _ in 0..500 {
-            who = build.hold().asked_to_yield();
-            if who.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let who = asked_within(build.hold(), std::time::Duration::from_millis(10000));
         let who = who.expect("the build was never asked to give way");
         let sneak = match admit::run(&req("sneak", 300, false), &me, child("eat:1")) {
             Err(admit::Error::Refused(r)) => r.to_string(),
@@ -419,14 +426,7 @@ fn door() {
     let measured = vm.ceiling_enforced();
     let left = admit::memory_left_mb().unwrap();
     let watcher = std::thread::spawn(move || {
-        let mut who = None;
-        for _ in 0..500 {
-            who = vm.hold().asked_to_yield();
-            if who.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let who = asked_within(vm.hold(), std::time::Duration::from_millis(10000));
         drop(vm.child().stdin.take());
         let _ = vm.wait();
         drop(vm);
@@ -497,15 +497,8 @@ fn door() {
     .expect("the disk's user admitted");
     let left = admit::memory_left_mb().unwrap();
     let watcher = std::thread::spawn(move || {
-        let mut who = None;
         // Twice the idle window: unneeded, it would be asked within it.
-        for _ in 0..100 {
-            who = used.hold().asked_to_yield();
-            if who.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let who = asked_within(used.hold(), std::time::Duration::from_millis(2000));
         drop(user.child().stdin.take());
         let _ = user.wait();
         drop(user);
