@@ -261,15 +261,31 @@ struct WaitReport(Option<(PathBuf, String)>);
 
 impl WaitReport {
     fn waiting(&mut self) {
+        self.waiting_as(me());
+    }
+
+    fn waiting_as(&mut self, id: String) {
         if self.0.is_some() {
             return;
         }
         let Some(p) = std::env::var_os(WAIT_REPORT_VAR).filter(|v| !v.is_empty()).map(PathBuf::from) else { return };
-        let id = me();
         if append(&p, &admit_decide::wait_line(false, &id, unix_ms())).is_ok() {
             self.0 = Some((p, id));
         }
     }
+}
+
+/// A wait for room done OUTSIDE `run` (a caller that waits on its own: forge's arbiter, its make-room), declared in
+/// the SAME report so a bench takes it off its limit too (2026-12-20: a bench step cut at 60 s, its build green, the
+/// wait spent in forge's own loop reported nowhere). Opens when made, closes when dropped. `tag` keeps its id apart
+/// from this process's own `run` waits. 🛑 The ONE writer of the report: a caller never appends a line itself.
+pub struct Waiting(#[allow(dead_code, reason = "held for its Drop: the `done` line")] WaitReport);
+
+/// Opens a declared wait (see `Waiting`); nothing when no report is named.
+pub fn waiting(tag: &str) -> Waiting {
+    let mut w = WaitReport(None);
+    w.waiting_as(format!("{}-{tag}", me()));
+    Waiting(w)
 }
 
 impl Drop for WaitReport {

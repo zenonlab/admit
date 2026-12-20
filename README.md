@@ -58,7 +58,10 @@ A caller that times its children (a test bench, a build budget) names a file in 
 request that has to wait appends `wait <id> <unix ms>` once, then `done <id> <unix ms>` when it is admitted
 or gives up; a request admitted at once writes nothing. `admit_decide::waited_ms` reads it back (closed
 waits whole, open ones up to now, torn lines ignored), so time spent waiting for room is never counted
-against the child. The format is frozen: readers older than this crate parse it.
+against the child. The format is frozen: readers older than this crate parse it. A program that waits for
+room on its own, outside `run` (an arbiter of its own, a command that makes room), declares that wait with
+`admit::waiting(tag)`: `wait` when made, `done` when dropped, through the same single writer, never a line
+appended by the caller.
 
 Programs share the count through a ledger (one small file per running job, removed by the next reader
 once its process is gone) and one machine lock held only while deciding (milliseconds).
