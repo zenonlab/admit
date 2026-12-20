@@ -568,7 +568,7 @@ pub fn ask_to_yield(need_mb: u64, asker: u8, who: &str) -> usize {
 pub fn enforce_yield(grace_s: u64) -> usize {
     live_entries(&ledger_dir())
         .into_iter()
-        .filter(|(path, _, e)| {
+        .filter(|(path, _, _)| {
             let asked = fs::metadata(yield_mark(path)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
             admit_decide::must_force(asked, grace_s, lease_mark(path).exists())
         })
