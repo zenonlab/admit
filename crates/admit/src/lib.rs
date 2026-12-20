@@ -562,14 +562,15 @@ pub fn ask_to_yield(need_mb: u64, asker: u8, who: &str) -> usize {
     pick.iter().filter(|i| write_entry(&yield_mark(&entries[**i].0), &format!("{} {who}\n", me())).is_ok()).count()
 }
 
-/// Stops, through the kernel, every job asked to give way more than `grace_s` seconds ago that still runs (it
-/// promised `yields` and did not keep it: DESIGN.md section 8). Returns how many were stopped.
+/// Stops, through the kernel, every job asked to give way more than `grace_s` seconds ago that still runs
+/// (DESIGN.md sections 8 and 12): its consent is never asked (`admit_decide::must_force`; a lease only by its
+/// release command). Returns how many were stopped.
 pub fn enforce_yield(grace_s: u64) -> usize {
     live_entries(&ledger_dir())
         .into_iter()
         .filter(|(path, _, e)| {
             let asked = fs::metadata(yield_mark(path)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
-            e.rank.yields && admit_decide::plan::overdue(asked, grace_s)
+            admit_decide::must_force(asked, grace_s, lease_mark(path).exists())
         })
         .filter(|(_, pid, e)| os::stop_job(*pid, e.key.as_deref()))
         .count()
@@ -675,6 +676,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let one_at_a_time = settings.policy_for(machine_memory().map(|m| m.0), has_battery(), has_desktop()).is_some_and(|p| p.one_heavy_at_a_time);
     // Running jobs this request asked to give way (their marks are withdrawn if it starts without them).
     let mut asked: Vec<PathBuf> = Vec::new();
+    // NOTHING HOLDS THE ROOM FOREVER (2026-12-20): asked jobs this request already stopped through the kernel.
+    let mut forced: Vec<PathBuf> = Vec::new();
+    let grace_s = settings.policy(admit_decide::plan::Profile::Desktop).map_or(admit_decide::plan::Policy::of(admit_decide::plan::Profile::Desktop).yield_grace_s, |p| p.yield_grace_s);
     // Idle measurement (DESIGN.md section 12): each opted-in job's first sample of this window (unix ms, cpu ms).
     let mut samples: std::collections::HashMap<PathBuf, (u64, u64)> = std::collections::HashMap::new();
     let began = std::time::Instant::now();
@@ -807,16 +811,17 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
                 // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
-                // Idle: measured by the kernel's processor time over `idle-window-s`, for jobs that accepted it only
-                // (DESIGN.md section 12). `next_look` = when an undecided one can be decided (the wait wakes then).
+                // Idle: measured by the kernel's processor time over `idle-window-s`, for EVERY job but one a
+                // `hold-exempt` line names (DESIGN.md section 12, 2026-12-20: never the job's own consent).
+                // `next_look` = when an undecided one can be decided (the wait wakes then).
                 let now = unix_ms();
                 let window_ms = settings.idle_window_s.saturating_mul(1000);
                 let mut next_look: Option<u64> = None;
-                // One step per ledger job, `None` = not opted in or unreadable (never stopped as idle).
+                // One step per ledger job, `None` = exempt or unreadable (never stopped as idle).
                 let mut steps: Vec<Option<admit_decide::IdleStep>> = Vec::with_capacity(entries.len());
                 for (i, (path, _, e)) in entries.iter().enumerate() {
                     steps.push(None);
-                    if !admit_decide::idle_opted(settings.idle_stop, e.rank.idle_stop) {
+                    if admit_decide::exempt(&e.name, &settings.hold_exempt) {
                         continue;
                     }
                     let step = cpu.get(i).copied().flatten().map(|c| admit_decide::idle_step(samples.get(path).copied(), (now, c), window_ms, settings.idle_busy_pct));
@@ -837,7 +842,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     .enumerate()
                     .filter_map(|(i, (path, _, e))| {
                         let born = path.file_name()?.to_str().and_then(admit_decide::parse_ledger_name)?.1;
-                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()) })
+                        let overtime = admit_decide::overtime(settings.hold_limit_s, held_ms(path));
+                        let exempt = admit_decide::exempt(&e.name, &settings.hold_exempt);
+                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()), overtime, exempt })
                     })
                     .collect();
                 let want = asks;
@@ -851,6 +858,24 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                         }
                     }
                 }
+                // NOTHING WAITS ON A JOB'S GOOD WILL (2026-12-20): an asked job still there past its grace is stopped
+                // HERE, by the kernel (its job object, its systemd scope), never left to its owner. Once per job.
+                let mut next_force: Option<u64> = None;
+                for (path, pid, e) in &entries {
+                    let (was_asked, was_forced) = (asked.contains(path), forced.contains(path));
+                    let asked_s = fs::metadata(yield_mark(path)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
+                    match admit_decide::force_step(was_asked, was_forced, asked_s, grace_s, lease_mark(path).exists()) {
+                        admit_decide::Force::Now => {
+                            forced.push(path.clone());
+                            let done = os::stop_job(*pid, e.key.as_deref());
+                            eprintln!("admit: {}: {} asked {} s ago did not give way: {}", req.name, e.name, asked_s.unwrap_or(0), if done { "STOPPED by the door" } else { "could NOT be stopped (named, not hidden)" });
+                        }
+                        admit_decide::Force::In(ms) => next_force = Some(next_force.map_or(ms, |n| n.min(ms))),
+                        admit_decide::Force::Nothing => {}
+                    }
+                }
+                // The first job to become overtime: the wait wakes then (never sleeps past a stoppable job).
+                let next_over = entries.iter().filter(|(_, _, e)| !admit_decide::exempt(&e.name, &settings.hold_exempt)).filter_map(|(p, _, _)| admit_decide::until_overtime(settings.hold_limit_s, held_ms(p))).min();
                 // BACKFILL (DESIGN.md section 12): waiting only for memory OUTSIDE the door, this claim holds back no
                 // smaller request that fits now. Rewritten only when that changes (every write wakes every waiter).
                 let outside_only = settings.backfill && admit_decide::door_cannot_help(left, &door_held, settings.floor_mb, want);
@@ -880,7 +905,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 // An idle job not yet decided, or the next report: woken then too (declared, DESIGN.md section 12).
                 let mut also = |d: std::time::Duration| recheck = Some(recheck.map_or(d, |r| r.min(d)));
                 also(std::time::Duration::from_millis(admit_decide::until_limit_ms(settings.wait_limit_s, began.elapsed().as_millis())));
-                if let Some(ms) = next_look {
+                for ms in [next_look, next_force, next_over].into_iter().flatten() {
                     also(std::time::Duration::from_millis(ms));
                 }
                 if settings.wait_report_s > 0 {
@@ -928,6 +953,12 @@ fn tell_ceiling(cmd: &mut Command, ceiling_mb: u64, cores: Option<u32>, cores_va
         }
         cmd.env("WSLENV", cur);
     }
+}
+
+/// How long a ledger job has held its entry (ms): the entry file's age, written ONCE at admission (never
+/// rewritten: marks live beside it). `None` = unreadable (then never judged overtime).
+fn held_ms(entry: &Path) -> Option<u128> {
+    fs::metadata(entry).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_millis())
 }
 
 fn write_entry(path: &Path, line: &str) -> io::Result<()> {

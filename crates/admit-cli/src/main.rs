@@ -242,11 +242,8 @@ fn run(a: &Args) -> ExitCode {
                 return ExitCode::from(REFUSED);
             }
         };
-        if !a.yields && !a.learn && !a.idle_stop {
-            let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-            drop(hold);
-            return ExitCode::from(u8::try_from(code).unwrap_or(1));
-        }
+        // 🛑 EVERY job is watched (2026-12-20): any job may be asked to give way (idle, held past hold-limit-s),
+        // its consent never asked. ⚠️ NEVER bring back a « plain job: just wait » branch.
         // Learned: the kernel's peak is read at every watch turn (Linux knows it only while the scope lives) and
         // once more at the end (Windows keeps it after the exit).
         let mut peak: Option<u64> = None;
@@ -301,13 +298,10 @@ fn run(a: &Args) -> ExitCode {
                     }
                 }
             }
-            if !a.yields && !a.idle_stop {
-                continue;
-            }
             if let Some(who) = hold.asked_to_yield() {
-                if a.idle_stop {
-                    // Its owner starts it again when needed: admit never restarts an idle job on its own.
-                    eprintln!("admit: STOPPED WHILE IDLE: {who} waits for the memory {} held doing nothing; start it again when needed", a.name);
+                if !admit::decide::restarts_when_asked(a.yields, a.idle_stop) {
+                    // Its owner starts it again when needed: admit never restarts a stopped job on its own.
+                    eprintln!("admit: STOPPED: {who} waits for the memory {} held (idle, or held past hold-limit-s); start it again when needed", a.name);
                     stop_tree(pid);
                     drop(hold);
                     let _ = waiter.join();

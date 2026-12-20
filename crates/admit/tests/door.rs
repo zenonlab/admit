@@ -149,8 +149,9 @@ fn door() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let conf = base.join("machine.conf");
-    // A 1 s idle window: case 10 measures idleness without a minute's wait.
-    std::fs::write(&conf, "floor-mb 0\nidle-window-s 1\nwait-report-s 0\n").unwrap();
+    // A 1 s idle window: case 10 measures idleness without a minute's wait; a 1 s grace: case 14 sees a job that
+    // never answers stopped by the door without a minute's wait.
+    std::fs::write(&conf, "floor-mb 0\nidle-window-s 1\nwait-report-s 0\nyield-grace 1\n").unwrap();
     // SAFETY: set once, before any thread of this test reads them; `eater` never reads them.
     unsafe {
         std::env::set_var("ADMIT_MACHINE_CONF", &conf);
@@ -441,6 +442,42 @@ fn door() {
     let who = watcher.join().unwrap();
     if measured {
         assert_eq!(who.as_deref(), Some("background"), "the idle job was never asked to stop (the request waited {waited:?})");
+    }
+
+    case(14);
+    // 14. NOTHING HOLDS THE ROOM FOREVER (2026-12-20): a job that never opted in to anything (no yields, no idle stop)
+    //     and never reads an ask, idle, is stopped BY THE WAITING REQUEST through the kernel once the grace is over.
+    //     Before: never asked at all, the request waited for its end.
+    let mut stubborn = admit::run(&admit::Request { priority: 2, ..req("stubborn", 3_000, false) }, &me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("stubborn job admitted");
+    let measured = stubborn.ceiling_enforced();
+    let left = admit::memory_left_mb().unwrap();
+    let watcher = std::thread::spawn(move || {
+        // Nobody here reads `asked_to_yield`. 10 s: idle window 1 s + grace 1 s, far within; past it the test ends it.
+        let mut ended = None;
+        for _ in 0..500 {
+            if let Ok(Some(st)) = stubborn.child().try_wait() {
+                ended = Some(st);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if ended.is_none() {
+            drop(stubborn.child().stdin.take());
+            let _ = stubborn.wait();
+        }
+        drop(stubborn);
+        ended
+    });
+    let mut low = admit::run(&admit::Request { priority: 0, ..req("background", left - 1_000, true) }, &me, child("eat:1")).expect("the stubborn job's room was given");
+    assert!(low.wait().unwrap().success());
+    drop(low);
+    let ended = watcher.join().unwrap();
+    if measured {
+        assert!(ended.is_some_and(|st| !st.success()), "a job that never opted in kept its room until the test ended it: {ended:?}");
     }
 
     case(12);

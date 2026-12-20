@@ -31,14 +31,24 @@
 (* GIVE UP, keeping nothing; the holder keeps the room. DoorLimit.cfg runs   *)
 (* the FAULTY rules of 19/12 with it: every run must still end (the limit   *)
 (* alone rules out an endless wait), while DoorOld, without it, fails.      *)
+(*                                                                         *)
+(* Reclaim (20/12/2026, `hold-limit-s`, idle for every job): NOTHING HOLDS *)
+(* THE ROOM FOREVER. A worker may be ENDLESS (a server, a VM, a hung job:  *)
+(* it never finishes on its own and never promised to yield). With Reclaim *)
+(* any held worker, idle or overtime, whatever its rank and consent, is    *)
+(* stoppable; one that never promised to restart goes for good. Assumed:  *)
+(* a finite worker finishes once it runs (strong fairness: it finishes    *)
+(* within hold-limit-s, or a `hold-exempt` line names it).                *)
+(* DoorHoldForever.cfg (no Reclaim, no Limit) MUST fail: an endless worker *)
+(* that never yields keeps a request waiting forever.                     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Jobs, Cap, OwnLastResort, Strict, Limit
+CONSTANTS Jobs, Cap, OwnLastResort, Strict, Limit, Reclaim
 
-VARIABLES st, rank, yields, lease, needs, after
+VARIABLES st, rank, yields, lease, needs, after, endless
 
-vars == <<st, rank, yields, lease, needs, after>>
+vars == <<st, rank, yields, lease, needs, after, endless>>
 
 Held == {j \in Jobs : st[j] = "held"}
 Free == Cap - Cardinality(Held)
@@ -52,6 +62,7 @@ Stoppable(c, w) ==
     /\ ~Needed(c)
     /\ \/ lease[c]
        \/ yields[c] /\ rank[c] < rank[w]
+       \/ Reclaim
 
 Own(c, w) == c \in needs[w]
 
@@ -67,10 +78,12 @@ Plan(w) ==
 \* A lease has no rank, need, dependency nor yield of its own; a worker names at
 \* most ONE job it needs and ONE it ends after (the 19/12 cycle has one of each).
 Opt == {{}} \cup {{k} : k \in Jobs}
-Base == [rank : {0}, yields : {FALSE}, lease : {TRUE}, needs : {{}}, after : {{}}]
-        \cup {r \in [rank : 0..2, yields : BOOLEAN, lease : {FALSE}, needs : Opt, after : Opt] :
+Base == [rank : {0}, yields : {FALSE}, lease : {TRUE}, needs : {{}}, after : {{}}, endless : {FALSE}]
+        \cup {r \in [rank : 0..2, yields : BOOLEAN, lease : {FALSE}, needs : Opt, after : Opt, endless : BOOLEAN] :
                 \* admit refuses a job that ends only after another unless it yields.
-                r.after # {} => r.yields}
+                /\ r.after # {} => r.yields
+                \* An endless worker never promised to yield (a build that yields always ends).
+                /\ r.endless => (~r.yields /\ r.after = {})}
 
 Init ==
     \E cf \in [Jobs -> Base] :
@@ -90,6 +103,9 @@ Init ==
         /\ lease  = [j \in Jobs |-> cf[j].lease]
         /\ needs  = [j \in Jobs |-> cf[j].needs]
         /\ after  = [j \in Jobs |-> cf[j].after]
+        /\ endless = [j \in Jobs |-> cf[j].endless]
+        \* Nobody ends only after an endless worker.
+        /\ \A j \in Jobs : \A k \in cf[j].after : ~cf[k].endless
         /\ st     = [j \in Jobs |-> IF cf[j].lease THEN "held" ELSE "wait"]
 
 \* Admitted when room is free and no waiting request outranks it.
@@ -98,24 +114,26 @@ Admit(j) ==
     /\ Free >= 1
     /\ \A k \in Jobs : st[k] = "wait" => rank[k] <= rank[j]
     /\ st' = [st EXCEPT ![j] = "held"]
-    /\ UNCHANGED <<rank, yields, lease, needs, after>>
+    /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
 
 \* A worker ends once every job it ends after is over.
 Finish(j) ==
     /\ st[j] = "held"
     /\ ~lease[j]
+    /\ ~endless[j]
     /\ \A k \in after[j] : st[k] \in {"done", "gone"}
     /\ st' = [st EXCEPT ![j] = "done"]
-    /\ UNCHANGED <<rank, yields, lease, needs, after>>
+    /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
 
 \* A waiting request without room stops one holder of its plan: a lease is
-\* released for good, a yielding worker goes back to wait (its owner relaunches).
+\* released for good, a yielding worker goes back to wait (its owner relaunches),
+\* a worker that never promised to yield is stopped for good (`admit run` exits 5).
 Yield(w) ==
     /\ st[w] = "wait"
     /\ Free < 1
     /\ \E c \in Plan(w) :
-         st' = [st EXCEPT ![c] = IF lease[c] THEN "gone" ELSE "wait"]
-    /\ UNCHANGED <<rank, yields, lease, needs, after>>
+         st' = [st EXCEPT ![c] = IF lease[c] \/ ~yields[c] THEN "gone" ELSE "wait"]
+    /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
 
 \* The Trinity (wait-limit-s): a request still waiting past its limit gives up and
 \* keeps nothing ("gone"); no holder is touched, whoever holds the room keeps it.
@@ -123,10 +141,11 @@ GiveUp(w) ==
     /\ Limit
     /\ st[w] = "wait"
     /\ st' = [st EXCEPT ![w] = "gone"]
-    /\ UNCHANGED <<rank, yields, lease, needs, after>>
+    /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
 
-\* Over: no worker left waiting or running (leases may stay held).
-Over == \A j \in Jobs : ~lease[j] => st[j] \in {"done", "gone"}
+\* Over: no request left waiting, no finite worker left running (leases and
+\* endless workers may stay held: nobody waits for their room).
+Over == \A j \in Jobs : st[j] # "wait" /\ (~lease[j] /\ ~endless[j] => st[j] \in {"done", "gone"})
 
 Rest == Over /\ UNCHANGED vars
 
@@ -135,7 +154,7 @@ Next == \/ \E j \in Jobs : Admit(j) \/ Finish(j) \/ Yield(j) \/ GiveUp(j)
 
 \* The limit is a clock: a request waiting again and again reaches it (strong
 \* fairness), however the other steps go. Without Limit, GiveUp is never enabled.
-Spec == Init /\ [][Next]_vars /\ WF_vars(Next) /\ \A j \in Jobs : SF_vars(GiveUp(j))
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next) /\ \A j \in Jobs : SF_vars(GiveUp(j)) /\ SF_vars(Finish(j))
 
 \* Liveness: every run ends with no worker left (no deadlock, no endless yield loop).
 Termination == <>Over

@@ -169,9 +169,15 @@ pub struct Settings {
     /// 18 min (12-07), 45 min and 3 h (12-19) of waits nobody ended. ⚠️ Only the code holds the default: older pinned
     /// readers refuse an unknown key, so the machine file names it only once every reader knows it.
     pub wait_limit_s: u64,
-    /// `idle-stop no` turns the idle stop off for the whole machine (a job's own opt-in is then ignored): the
-    /// human keeps every job running and waits instead. Default yes.
+    /// Always yes (2026-12-20, operator: « nothing holds memory forever, by design »): `idle-stop no` is REFUSED;
+    /// the one way out is a named `hold-exempt`. Kept as a field for the older readers' key.
     pub idle_stop: bool,
+    /// NOTHING HOLDS THE ROOM FOREVER (2026-12-20): a job held longer than this (`hold-limit-s`, default 3600, never 0)
+    /// may be stopped by ANY waiting request, busy or not, whatever its rank or its own consent.
+    pub hold_limit_s: u64,
+    /// The ONE way out of the idle and overtime stops: `hold-exempt <job name> -- <reason>` (name exact, reason
+    /// required). Never a machine-wide switch.
+    pub hold_exempt: Vec<(String, String)>,
     /// `backfill no`: a request waiting for memory held outside the door keeps holding back smaller ones (strict
     /// order, the biggest never overtaken). Default yes.
     pub backfill: bool,
@@ -219,6 +225,66 @@ pub fn until_limit_ms(limit_s: u64, waited_ms: u128) -> u64 {
     u64::try_from((u128::from(limit_s) * 1000).saturating_sub(waited_ms)).unwrap_or(u64::MAX)
 }
 
+/// A job may hold the room this long before any waiting request may stop it: CHOSEN, not measured (a build takes
+/// minutes, a bench pass under an hour; an endless server or a hung job is exactly what it ends).
+pub const DEFAULT_HOLD_LIMIT_S: u64 = 3600;
+
+/// NOTHING HOLDS THE ROOM FOREVER: has a job held its entry `held_ms` long (the entry file's age: written ONCE at
+/// admission) past `limit_s`? Unreadable age = not judged overtime (its idle stop still applies).
+pub fn overtime(limit_s: u64, held_ms: Option<u128>) -> bool {
+    held_ms.is_some_and(|h| h >= u128::from(limit_s) * 1000)
+}
+
+/// Is this job named by a `hold-exempt` line (exact name)? The only job the idle and overtime stops spare.
+pub fn exempt(name: &str, exempt: &[(String, String)]) -> bool {
+    exempt.iter().any(|(n, _)| n == name)
+}
+
+/// NOTHING WAITS ON A JOB'S GOOD WILL: a job asked to give way more than `grace_s` ago and still there is
+/// STOPPED by the waiting request itself (its kernel job). Never a lease: its memory lives outside any process,
+/// only its release command gives it back (a release that failed keeps the lease, named).
+pub fn must_force(asked_s: Option<u64>, grace_s: u64, lease: bool) -> bool {
+    !lease && plan::overdue(asked_s, grace_s)
+}
+
+/// What a waiting request does about one job this turn (`force_step`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Force {
+    /// Stop it now, through the kernel.
+    Now,
+    /// Look again in this many ms (its grace ends then).
+    In(u64),
+    /// Nothing: not asked by this request, already stopped, a lease, or its mark unreadable.
+    Nothing,
+}
+
+/// One turn of a waiting request over one job (`asked`: by THIS request; `forced`: already stopped by it). ⚠️ Once
+/// per job: a second stop names it twice and may hit whatever took its pid. A lease is never stopped, so never
+/// woken for.
+pub fn force_step(asked: bool, forced: bool, asked_s: Option<u64>, grace_s: u64, lease: bool) -> Force {
+    if !asked || forced || lease {
+        return Force::Nothing;
+    }
+    if must_force(asked_s, grace_s, lease) {
+        return Force::Now;
+    }
+    asked_s.map_or(Force::Nothing, |a| Force::In(grace_s.saturating_sub(a).saturating_add(1).saturating_mul(1000)))
+}
+
+/// When a job held `held_ms` becomes overtime (ms, `None` = already is or age unreadable): the wait wakes then,
+/// from the kernel's timer, so a request never sleeps past the moment a job became stoppable.
+pub fn until_overtime(limit_s: u64, held_ms: Option<u128>) -> Option<u64> {
+    let left = (u128::from(limit_s) * 1000).checked_sub(held_ms?)?;
+    (left > 0).then(|| u64::try_from(left).unwrap_or(u64::MAX))
+}
+
+/// What `admit run` does when its job is asked to give way: `true` = its owner promised `yields` (it gave way and
+/// starts again once there is room); `false` = stopped for good (idle, overtime, or `--stops-when-idle`): its
+/// owner starts it again when needed, `admit run` never does.
+pub fn restarts_when_asked(yields: bool, idle_stop: bool) -> bool {
+    yields && !idle_stop
+}
+
 /// A learned job's first ceiling when the machine file says nothing: 2 GB, enough for most renders and
 /// builds; a job that needs more hits it once and learns (`learned_after`).
 pub const DEFAULT_LEARN_FIRST_MB: u64 = 2048;
@@ -236,6 +302,8 @@ impl Default for Settings {
             wait_report_s: DEFAULT_WAIT_REPORT_S,
             wait_limit_s: DEFAULT_WAIT_LIMIT_S,
             idle_stop: true,
+            hold_limit_s: DEFAULT_HOLD_LIMIT_S,
+            hold_exempt: Vec::new(),
             backfill: true,
         }
     }
@@ -247,14 +315,14 @@ impl Default for Settings {
 /// never a default (a typo would otherwise silently drop a reserve).
 /// The machine file's own keys; with `plan::POLICY_KEYS`, every key the file accepts. ⚠️ ONE list: the parser's
 /// refusal names them from here and `docs_tests` holds DESIGN.md and README.md to it.
-pub const MACHINE_KEYS: [&str; 10] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores", "idle-window-s", "idle-busy-pct", "wait-report-s", "idle-stop", "backfill", "wait-limit-s"];
+pub const MACHINE_KEYS: [&str; 12] = ["floor-mb", "learn-first-mb", "reserve", "reserve-cores", "idle-window-s", "idle-busy-pct", "wait-report-s", "idle-stop", "backfill", "wait-limit-s", "hold-limit-s", "hold-exempt"];
 
 pub fn parse_settings(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     let mut floor_seen = false;
     let mut learn_seen = false;
     let mut cores_seen = false;
-    let mut once = [false; 6];
+    let mut once = [false; 7];
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -279,6 +347,16 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 cores_seen = true;
             }
             ["reserve", name, v] => s.reserves.push(((*name).to_string(), num(v)?)),
+            ["idle-stop", "no"] => {
+                return Err(format!("line {}: idle-stop no would let an idle job hold memory forever, never allowed: name the one job with `hold-exempt <job name> -- <reason>`", i + 1))
+            }
+            ["hold-exempt", ..] => {
+                let rest = line["hold-exempt".len()..].trim();
+                match rest.split_once(" -- ").map(|(n, r)| (n.trim(), r.trim())) {
+                    Some((n, r)) if !n.is_empty() && !r.is_empty() => s.hold_exempt.push((n.to_string(), r.to_string())),
+                    _ => return Err(format!("line {}: hold-exempt <job name> -- <reason> (both required)", i + 1)),
+                }
+            }
             [k @ ("idle-stop" | "backfill"), v] => {
                 let on = match *v {
                     "yes" => true,
@@ -292,12 +370,13 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 *slot = on;
                 *seen = true;
             }
-            [k @ ("idle-window-s" | "idle-busy-pct" | "wait-report-s" | "wait-limit-s"), v] => {
+            [k @ ("idle-window-s" | "idle-busy-pct" | "wait-report-s" | "wait-limit-s" | "hold-limit-s"), v] => {
                 let n = v.parse::<u64>().map_err(|_| format!("line {}: « {v} » is not a number", i + 1))?;
                 let (slot, seen) = match *k {
                     "idle-window-s" => (&mut s.idle_window_s, &mut once[0]),
                     "idle-busy-pct" => (&mut s.idle_busy_pct, &mut once[1]),
                     "wait-report-s" => (&mut s.wait_report_s, &mut once[2]),
+                    "hold-limit-s" => (&mut s.hold_limit_s, &mut once[6]),
                     _ => (&mut s.wait_limit_s, &mut once[5]),
                 };
                 if *seen {
@@ -308,6 +387,9 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
                 }
                 if *k == "idle-busy-pct" && n > 100 {
                     return Err(format!("line {}: idle-busy-pct is a share of one core, 0 to 100", i + 1));
+                }
+                if *k == "hold-limit-s" && n == 0 {
+                    return Err(format!("line {}: hold-limit-s 0 would stop every job at once", i + 1));
                 }
                 if *k == "wait-limit-s" && n == 0 {
                     return Err(format!("line {}: wait-limit-s 0 would be an endless wait, never allowed", i + 1));
@@ -469,6 +551,10 @@ pub struct Candidate {
     /// again: `own_need_is_a_last_resort_never_a_deadlock` replays that day. Its reason stays: while any other
     /// plan exists, the zone is kept (18/12: a waiting build emptied its zone, then refilled it).
     pub own: bool,
+    /// Held past `hold-limit-s` (`overtime`): any waiting request may stop it, busy or not.
+    pub overtime: bool,
+    /// Named by `hold-exempt`: spared by the idle and overtime stops (never by its own rank's yield).
+    pub exempt: bool,
 }
 
 /// Is a job idle? `first`/`now` = (unix ms, the job's processor time in ms). `None` = not measured long enough yet
@@ -505,12 +591,6 @@ pub fn idle_step(first: Option<(u64, u64)>, now: (u64, u64), window_ms: u64, bus
             look_in_ms: Some(first.0.saturating_add(window_ms).saturating_sub(now.0).max(1)),
         },
     }
-}
-
-/// Whether a job's idleness is judged at all: the machine allows idle stops (`idle-stop`) AND the job accepted
-/// it (`idle_stop` / `--stops-when-idle`). Either one off = never stopped as idle, however quiet.
-pub fn idle_opted(machine_on: bool, job_on: bool) -> bool {
-    machine_on && job_on
 }
 
 /// When a waiting request looks again at one opted-in job: its step's own time, or, when its processor time was
@@ -669,15 +749,18 @@ pub fn waiting_report(name: &str, want_mb: u64, waited_s: u64, refusal: &Refusal
 /// Stopping one frees its whole entry: what it uses comes back to `left`, what it may still take leaves the sum.
 pub fn yield_plan(left_mb: Option<u64>, held: &[Held], floor_mb: u64, want_mb: u64, priority: u8, candidates: &[Candidate]) -> Option<Vec<usize>> {
     let mut left = left_mb?;
-    // Asked: a job that yields and matters less, OR (DESIGN.md section 12) a job measured idle that accepts to be
-    // stopped when idle, whatever its rank; never one a live job needs. The request's OWN needs come last of all
-    // (`Candidate::own`); then idle ones first (nothing is lost), then the least important, then the youngest.
-    let idle = |c: &Candidate| c.rank.idle_stop && c.idle;
+    // Asked: a job that yields and matters less, OR (2026-12-20, NOTHING HOLDS THE ROOM FOREVER) ANY job measured idle
+    // or held past `hold-limit-s`, whatever its rank and WITHOUT its consent, unless a `hold-exempt` line names it;
+    // never one a live job needs. ⚠️ NEVER bring back an opt-in here: a job that did not opt in held its room
+    // forever. The request's OWN needs come last of all (`Candidate::own`); then idle ones first (nothing is lost),
+    // then overtime ones, then the least important, then the youngest.
+    let idle = |c: &Candidate| !c.exempt && c.idle;
+    let over = |c: &Candidate| !c.exempt && c.overtime;
     let mut order: Vec<&Candidate> = candidates
         .iter()
-        .filter(|c| !c.needed && c.held < held.len() && (idle(c) || (c.rank.yields && c.rank.priority < priority)))
+        .filter(|c| !c.needed && c.held < held.len() && (idle(c) || over(c) || (c.rank.yields && c.rank.priority < priority)))
         .collect();
-    order.sort_by(|a, b| a.own.cmp(&b.own).then(idle(b).cmp(&idle(a))).then(a.rank.priority.cmp(&b.rank.priority)).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
+    order.sort_by(|a, b| a.own.cmp(&b.own).then(idle(b).cmp(&idle(a))).then(over(b).cmp(&over(a))).then(a.rank.priority.cmp(&b.rank.priority)).then(b.born.cmp(&a.born)).then(a.held.cmp(&b.held)));
     let mut gone = vec![false; held.len()];
     let mut chosen = Vec::new();
     for c in order {
@@ -1025,10 +1108,10 @@ mod idle_tests {
     }
 
     #[test]
-    fn an_idle_job_that_accepts_it_is_stopped_whatever_its_rank_and_a_needed_one_never() {
+    fn an_idle_job_is_stopped_whatever_its_rank_and_a_needed_one_never() {
         let i = Rank { priority: 2, yields: true, idle_stop: true };
         let busy = Rank { priority: 0, yields: true, idle_stop: false };
-        let c = |held, rank, idle, needed| Candidate { held, rank, born: held as u64, idle, needed, own: false };
+        let c = |held, rank, idle, needed| Candidate { held, rank, born: held as u64, idle, needed, own: false, overtime: false, exempt: false };
         // A rank-2 idle VM goes for a rank-0 request; the busy build (rank 0, not less than 0) stays.
         let plan = yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, true, false), c(1, busy, false, false)]);
         assert_eq!(plan, Some(vec![0]));
@@ -1036,9 +1119,10 @@ mod idle_tests {
         assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, false, false), c(1, busy, false, false)]), None);
         // Idle but NEEDED by a live job: never stopped, whoever asks.
         assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 0, &[c(0, i, true, true)]), None);
-        // Idle but never accepted to be stopped (no `i`): kept.
+        // Idle and never accepted to be stopped (no `i`): stopped all the same since 2026-12-20 (its consent is never
+        // asked: nothing holds the room forever).
         let plain = Rank { priority: 0, yields: false, idle_stop: false };
-        assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 1, &[c(0, plain, true, false)]), None);
+        assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 1, &[c(0, plain, true, false)]), Some(vec![0]));
         // Idle first, before a less important busy job that yields: nothing is lost.
         let low = Rank { priority: 0, yields: true, idle_stop: false };
         assert_eq!(yield_plan(Some(3_000), &held3(), 3_000, 2_000, 2, &[c(1, low, false, false), c(0, i, true, false)]), Some(vec![0]));
@@ -1052,12 +1136,12 @@ mod idle_tests {
         let zone = Rank { priority: 0, yields: false, idle_stop: true };
         let probe = Rank { priority: 1, yields: true, idle_stop: false };
         let held = [h("coquille build zone", 4_397, Some(4_397)), h("foreign load probe", 2_983, Some(2))];
-        let z = Candidate { held: 0, rank: zone, born: 1, idle: true, needed: false, own: true };
-        let p = Candidate { held: 1, rank: probe, born: 2, idle: false, needed: false, own: false };
+        let z = Candidate { held: 0, rank: zone, born: 1, idle: true, needed: false, own: true, overtime: false, exempt: false };
+        let p = Candidate { held: 1, rank: probe, born: 2, idle: false, needed: false, own: false, overtime: false, exempt: false };
         assert!(admit(Some(8_066), &held, 3_072, 5_606).is_err(), "the day's numbers: it did not fit");
         assert_eq!(yield_plan(Some(8_066), &held, 3_072, 5_606, 1, &[z, p]), Some(vec![0]), "its own zone goes, last resort");
         // The reason of the rule stays: another job that frees enough goes INSTEAD of the request's own zone.
-        let other = Candidate { held: 2, rank: zone, born: 3, idle: true, needed: false, own: false };
+        let other = Candidate { held: 2, rank: zone, born: 3, idle: true, needed: false, own: false, overtime: false, exempt: false };
         let held3 = [held[0].clone(), held[1].clone(), h("idle VM", 4_000, Some(4_000))];
         assert_eq!(yield_plan(Some(8_066), &held3, 3_072, 5_606, 1, &[z, p, other]), Some(vec![2]));
         // Needed by a LIVE job: still never stopped (a running chain's disk).
@@ -1095,10 +1179,13 @@ mod idle_tests {
                     idle: next(2) == 0,
                     needed: next(4) == 0,
                     own: next(3) == 0,
+                    overtime: next(3) == 0,
+                    exempt: next(4) == 0,
                 })
                 .collect();
             let (left, floor, want, prio) = (next(12_000), next(3_000), 1 + next(8_000), next(3) as u8);
-            let allowed = |c: &Candidate| !c.needed && ((c.rank.idle_stop && c.idle) || (c.rank.yields && c.rank.priority < prio));
+            // 2026-12-20: idle or overtime = stoppable by anyone, WITHOUT the job's consent; only `hold-exempt` spares.
+            let allowed = |c: &Candidate| !c.needed && ((!c.exempt && (c.idle || c.overtime)) || (c.rank.yields && c.rank.priority < prio));
             let fits = |gone: &[usize]| {
                 let freed: u64 = gone.iter().map(|&i| held[i].used_mb.unwrap_or(0)).sum();
                 let rest: Vec<Held> = (0..n).filter(|i| !gone.contains(i)).map(|i| held[i].clone()).collect();
@@ -1197,9 +1284,10 @@ mod idle_tests {
     }
 
     #[test]
-    fn every_automation_can_be_turned_off() {
-        let s = parse_settings("idle-stop no\nbackfill no\n").unwrap();
-        assert!(!s.idle_stop && !s.backfill);
+    fn backfill_can_be_turned_off_but_the_idle_stop_never() {
+        let s = parse_settings("backfill no\n").unwrap();
+        assert!(s.idle_stop && !s.backfill);
+        assert!(parse_settings("idle-stop no\n").unwrap_err().contains("hold-exempt"), "2026-12-20: never a machine-wide switch");
         let d = parse_settings("").unwrap();
         assert!(d.idle_stop && d.backfill);
         assert!(parse_settings("idle-stop maybe\n").is_err());
@@ -1235,8 +1323,8 @@ mod idle_tests {
 
     #[test]
     fn an_automation_turned_on_by_name_is_on() {
-        let s = parse_settings("idle-stop no\nbackfill no\n").unwrap();
-        assert!(!s.idle_stop && !s.backfill);
+        let s = parse_settings("backfill no\n").unwrap();
+        assert!(!s.backfill);
         let s = parse_settings("idle-stop yes\nbackfill yes\n").unwrap();
         assert!(s.idle_stop && s.backfill, "yes is on, whatever the default");
     }
@@ -1255,12 +1343,71 @@ mod idle_tests {
         assert_eq!(idle_step(Some((1_000, 50)), (10_999, 50), 10_000, 5).look_in_ms, Some(1), "never a zero wait");
     }
 
+    /// NOTHING HOLDS THE ROOM FOREVER (operator, 2026-12-20): an idle job or one held past `hold-limit-s` gives way
+    /// to ANY waiting request, whatever its rank and WITHOUT its consent (no `yields`, no `idle_stop`); only a
+    /// `hold-exempt` line spares it, and a live job's need still protects it.
     #[test]
-    fn only_a_job_that_accepted_it_on_a_machine_that_allows_it_is_judged_idle() {
-        assert!(idle_opted(true, true));
-        assert!(!idle_opted(true, false), "a job that never accepted an idle stop was judged");
-        assert!(!idle_opted(false, true), "idle-stop off on the machine was ignored");
-        assert!(!idle_opted(false, false));
+    fn nothing_holds_the_room_forever_without_its_consent() {
+        let held = [Held { name: "server".into(), max_mb: 6_000, used_mb: Some(6_000) }];
+        let stubborn = Rank { priority: 2, yields: false, idle_stop: false };
+        let c = Candidate { held: 0, rank: stubborn, born: 1, idle: true, needed: false, own: false, overtime: false, exempt: false };
+        assert_eq!(yield_plan(Some(1_000), &held, 500, 4_000, 0, &[c]), Some(vec![0]), "an idle job kept its room because it never opted in");
+        let busy_overtime = Candidate { idle: false, overtime: true, ..c };
+        assert_eq!(yield_plan(Some(1_000), &held, 500, 4_000, 0, &[busy_overtime]), Some(vec![0]), "a job held past the limit kept its room");
+        assert_eq!(yield_plan(Some(1_000), &held, 500, 4_000, 0, &[Candidate { exempt: true, ..c }]), None, "hold-exempt was ignored");
+        assert_eq!(yield_plan(Some(1_000), &held, 500, 4_000, 0, &[Candidate { exempt: true, ..busy_overtime }]), None);
+        assert_eq!(yield_plan(Some(1_000), &held, 500, 4_000, 0, &[Candidate { needed: true, ..busy_overtime }]), None, "a live job's need was overridden");
+        assert_eq!(yield_plan(Some(1_000), &held, 500, 4_000, 0, &[Candidate { idle: false, ..c }]), None, "a busy job in time was stopped for nothing");
+        // Order: idle first, then overtime, then the rank's own yield.
+        let two = [Held { name: "a".into(), max_mb: 6_000, used_mb: Some(6_000) }, Held { name: "b".into(), max_mb: 6_000, used_mb: Some(6_000) }];
+        let low = Candidate { held: 0, rank: Rank { priority: 0, yields: true, idle_stop: false }, born: 1, idle: false, needed: false, own: false, overtime: false, exempt: false };
+        let over = Candidate { held: 1, overtime: true, rank: stubborn, ..low };
+        assert_eq!(yield_plan(Some(1_000), &two, 500, 4_000, 1, &[low, over]), Some(vec![1]), "the overtime job goes before a job still in time");
+    }
+
+    #[test]
+    fn the_hold_limit_and_its_one_way_out_live_in_the_machine_file() {
+        assert_eq!(parse_settings("").unwrap().hold_limit_s, DEFAULT_HOLD_LIMIT_S);
+        assert_eq!(parse_settings("hold-limit-s 120\n").unwrap().hold_limit_s, 120);
+        assert!(parse_settings("hold-limit-s 0\n").unwrap_err().contains("every job"));
+        assert!(parse_settings("hold-limit-s 5\nhold-limit-s 6\n").unwrap_err().contains("twice"));
+        assert_eq!(parse_settings("wait-limit-s 30\n").unwrap().hold_limit_s, DEFAULT_HOLD_LIMIT_S, "two keys, two slots");
+        let s = parse_settings("hold-exempt bench VM -- the operator's desktop VM, closed by hand\n").unwrap();
+        assert_eq!(s.hold_exempt, vec![("bench VM".to_string(), "the operator's desktop VM, closed by hand".to_string())]);
+        assert!(exempt("bench VM", &s.hold_exempt) && !exempt("bench", &s.hold_exempt), "a name matches exactly, never a prefix");
+        assert!(parse_settings("hold-exempt bench VM\n").is_err(), "an exception without its reason");
+        assert!(parse_settings("hold-exempt  -- why\n").is_err(), "an exception without a job");
+        assert!(parse_settings("idle-stop no\n").is_err(), "a machine-wide switch off");
+        assert!(parse_settings("idle-stop yes\n").unwrap().idle_stop);
+        assert!(!overtime(60, Some(59_999)) && overtime(60, Some(60_000)) && !overtime(60, None));
+        assert_eq!(until_overtime(60, Some(59_000)), Some(1_000));
+        assert_eq!(until_overtime(60, Some(60_000)), None);
+        assert_eq!(until_overtime(60, None), None);
+    }
+
+    /// An asked job past its grace is stopped by the kernel, whatever it promised; a lease never (only its release
+    /// command gives its memory back). `admit run` restarts only a job that promised `yields`.
+    #[test]
+    fn an_asked_job_is_stopped_past_its_grace_never_a_lease() {
+        assert!(must_force(Some(61), 60, false));
+        assert!(!must_force(Some(60), 60, false), "stopped before its grace ended");
+        assert!(!must_force(None, 60, false), "stopped without being asked");
+        assert!(!must_force(Some(999), 60, true), "a lease killed: its memory would stay held and uncounted");
+        assert!(restarts_when_asked(true, false));
+        assert!(!restarts_when_asked(false, false), "a job that never promised to restart was restarted");
+        assert!(!restarts_when_asked(true, true));
+    }
+
+    /// One turn over one job: only a job THIS request asked, stopped once, woken for at the end of its grace;
+    /// never a lease, never a job asked by someone else.
+    #[test]
+    fn a_job_is_stopped_once_only_by_the_request_that_asked_it() {
+        assert_eq!(force_step(true, false, Some(61), 60, false), Force::Now);
+        assert_eq!(force_step(true, true, Some(61), 60, false), Force::Nothing, "stopped twice: named twice, and its pid may be another job by now");
+        assert_eq!(force_step(false, false, Some(61), 60, false), Force::Nothing, "stopped a job another request asked");
+        assert_eq!(force_step(true, false, Some(20), 60, false), Force::In(41_000));
+        assert_eq!(force_step(true, false, None, 60, false), Force::Nothing);
+        assert_eq!(force_step(true, false, Some(999), 60, true), Force::Nothing, "a lease woke the wait for a stop that never comes");
     }
 
     #[test]
@@ -1399,9 +1546,9 @@ mod tests {
         // (used 0, never yields), the floor 1 000.
         let held = [h("old build", 3_000, Some(1_000)), h("young build", 3_000, Some(500)), h("render", 2_000, Some(0))];
         let c = [
-            Candidate { held: 0, rank: r(1, true), born: 10, idle: false, needed: false, own: false },
-            Candidate { held: 1, rank: r(1, true), born: 20, idle: false, needed: false, own: false },
-            Candidate { held: 2, rank: r(0, false), born: 5, idle: false, needed: false, own: false },
+            Candidate { held: 0, rank: r(1, true), born: 10, idle: false, needed: false, own: false, overtime: false, exempt: false },
+            Candidate { held: 1, rank: r(1, true), born: 20, idle: false, needed: false, own: false, overtime: false, exempt: false },
+            Candidate { held: 2, rank: r(0, false), born: 5, idle: false, needed: false, own: false, overtime: false, exempt: false },
         ];
         // An AI answer (priority 2) of 2 000: stopping the young build alone frees 500 + 2 500: enough.
         assert!(admit(Some(8_000), &held, 1_000, 2_000).is_err());
@@ -1414,7 +1561,7 @@ mod tests {
         assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 1, &c), None);
         assert_eq!(yield_plan(None, &held, 1_000, 2_000, 2, &c), None);
         // The least important goes first, whatever its age.
-        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1, idle: false, needed: false, own: false }, Candidate { held: 1, rank: r(1, true), born: 99, idle: false, needed: false, own: false }];
+        let c2 = [Candidate { held: 0, rank: r(0, true), born: 1, idle: false, needed: false, own: false, overtime: false, exempt: false }, Candidate { held: 1, rank: r(1, true), born: 99, idle: false, needed: false, own: false, overtime: false, exempt: false }];
         assert_eq!(yield_plan(Some(8_000), &held, 1_000, 2_000, 2, &c2), Some(vec![0]));
     }
 

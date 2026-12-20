@@ -3,7 +3,8 @@
 # Door.cfg and DoorCap1.cfg (today's rules, 2 and 1 units of memory) MUST pass, and DoorLimit.cfg (the faulty rules of
 # 2026-12-19 WITH wait-limit-s: the limit alone ends every wait) too. Each negative check MUST FAIL, or
 # the model proves nothing: DoorOld.cfg (both rules of 2026-12-19 off), DoorEqualRank.cfg (a job ranked equal to the
-# job it ends after), DoorOwnBan.cfg (a waiting request never stops what it needs). Exit 0 only when all answer so.
+# job it ends after), DoorOwnBan.cfg (a waiting request never stops what it needs), DoorHoldForever.cfg (2026-12-20:
+# no reclaim, an endless worker keeps the room forever). Exit 0 only when all answer so.
 set -u
 [ -n "${TLA2TOOLS:-}" ] && [ -f "$TLA2TOOLS" ] || { echo "REFUSED: TLA2TOOLS must name tla2tools.jar"; exit 2; }
 command -v java > /dev/null || { echo "REFUSED: java not found (TLC needs Java 11 or later)"; exit 2; }
@@ -17,7 +18,7 @@ for pos in Door DoorCap1 DoorLimit; do
   if [ "$c" -eq 0 ]; then echo "$pos: GREEN ($(grep -o '[0-9,]* distinct states found' "$out/$pos.log" | head -n 1))"
   else echo "$pos: RED (exit $c): $(grep -m 1 -E 'Error|violated|Deadlock' "$out/$pos.log")"; rc=1; fi
 done
-for neg in DoorOld DoorEqualRank DoorOwnBan; do
+for neg in DoorOld DoorEqualRank DoorOwnBan DoorHoldForever; do
   tlc "$neg"; c=$?
   if [ "$c" -ne 0 ]; then echo "$neg: failed as it must ($(grep -m 1 -E 'violated|Deadlock' "$out/$neg.log"))"
   else echo "$neg: BLIND, the negative check passed (the model proves nothing)"; rc=1; fi
