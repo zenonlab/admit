@@ -325,3 +325,18 @@ fn the_program_is_the_same_door() {
     assert!(said.contains("GAVE WAY: ai answer matters more"), "{said}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// No machine file: the floor is sized on THIS machine's RAM (`default_floor_mb`), never refused, never a fixed
+/// 3072 that a 2 GB machine could never pass (every job refused, even 64 MB: measured on a fresh 2 GB install).
+#[test]
+fn without_a_machine_file_the_floor_is_sized_on_this_machine() {
+    let base = std::env::temp_dir().join(format!("admit-nofile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let out = admit(&base).arg("status").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let floor = admit::decide::default_floor_mb(admit::machine_memory().map(|(ram, _, _)| ram));
+    assert!(out.status.success(), "no machine file is never an error: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(&format!("floor {floor} MB")), "floor sized on this machine ({floor} MB): {text}");
+    let _ = std::fs::remove_dir_all(&base);
+}

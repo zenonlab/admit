@@ -148,7 +148,7 @@ other requests count it as none (a long-lived server must not stop every build; 
 
 ## The machine file
 `%ProgramData%\admit\machine.conf` (Windows), `/etc/admit.conf` (Unix), or the file `ADMIT_MACHINE_CONF`
-names. Absent: a 3072 MB floor and no reserve.
+names. Absent: a floor of an eighth of the machine's RAM, at most 3072 MB, and no reserve.
 
     floor-mb 4096                 # kept for the human's own programs
     learn-first-mb 1024           # the first ceiling of a learned job (admit run --learn)

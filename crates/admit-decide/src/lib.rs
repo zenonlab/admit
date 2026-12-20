@@ -196,8 +196,17 @@ impl Settings {
     }
 }
 
-/// The floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
+/// The largest floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
 pub const DEFAULT_FLOOR_MB: u64 = 3072;
+
+/// The floor when the machine file is absent, SIZED ON THE MACHINE: an eighth of its RAM, at most
+/// `DEFAULT_FLOOR_MB`; RAM unreadable = `DEFAULT_FLOOR_MB`.
+/// ⚠️ NEVER a fixed floor alone: on a 2 GB machine 3072 MB is more than all its RAM, and the door refused every
+/// job, even 64 MB, forever (a fresh Linux install on a 2 GB trial machine, measured). A machine with 24 GB or
+/// more keeps exactly the old 3072.
+pub fn default_floor_mb(ram_mb: Option<u64>) -> u64 {
+    ram_mb.filter(|r| *r > 0).map_or(DEFAULT_FLOOR_MB, |r| (r / 8).min(DEFAULT_FLOOR_MB))
+}
 
 /// A job quiet for this long is idle (DESIGN.md section 12): long enough that a build between two crates or a VM
 /// between two tests is not taken for asleep, short enough that a waiting request is not kept a quarter hour.
@@ -1007,6 +1016,13 @@ mod wsl_unit_tests {
         assert_eq!(learned_after(Some(5), None, false, 8), Some(5));
         assert!(learned_name_ok("pub3d-render.v2") && !learned_name_ok("a b") && !learned_name_ok("") && !learned_name_ok("../x"));
         assert!(!learned_name_ok(&"a".repeat(101)));
+        // The floor without a machine file is sized on the RAM: an eighth, at most 3072, 3072 when unreadable.
+        assert_eq!(default_floor_mb(Some(2048)), 256, "a 2 GB machine keeps room for its jobs");
+        assert_eq!(default_floor_mb(Some(16384)), 2048);
+        assert_eq!(default_floor_mb(Some(24576)), DEFAULT_FLOOR_MB, "24 GB: exactly the old floor");
+        assert_eq!(default_floor_mb(Some(32768)), DEFAULT_FLOOR_MB, "never above the old floor");
+        assert_eq!(default_floor_mb(None), DEFAULT_FLOOR_MB);
+        assert_eq!(default_floor_mb(Some(0)), DEFAULT_FLOOR_MB, "RAM read as 0 = unreadable, never a 0 floor");
         let s = parse_settings("learn-first-mb 512\n").unwrap();
         assert_eq!((s.learn_first_mb, s.floor_mb), (512, DEFAULT_FLOOR_MB));
         assert_eq!(parse_settings("").unwrap().learn_first_mb, DEFAULT_LEARN_FIRST_MB);

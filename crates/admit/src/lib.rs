@@ -388,12 +388,15 @@ pub fn settings_path() -> PathBuf {
     os::default_settings_path()
 }
 
-/// The machine file read; absent = the defaults (floor 3 GB, no reserve).
+/// The machine file read; absent = the defaults, the floor sized on this machine's RAM
+/// (`admit_decide::default_floor_mb`: an eighth, at most 3 GB), no reserve.
 pub fn settings() -> Result<Settings, Error> {
     let p = settings_path();
     match fs::read_to_string(&p) {
         Ok(t) => admit_decide::parse_settings(&t).map_err(|e| Error::Settings(format!("{}: {e}", p.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(Settings { floor_mb: admit_decide::default_floor_mb(os::machine_memory().map(|(ram, _, _)| ram)), ..Settings::default() })
+        }
         Err(e) => Err(Error::Settings(format!("{}: {e}", p.display()))),
     }
 }
