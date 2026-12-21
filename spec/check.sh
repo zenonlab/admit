@@ -20,7 +20,8 @@ for pos in Door DoorCap1 DoorLimit; do
 done
 for neg in DoorOld DoorEqualRank DoorOwnBan DoorHoldForever; do
   tlc "$neg"; c=$?
-  if [ "$c" -ne 0 ]; then echo "$neg: failed as it must ($(grep -m 1 -E 'violated|Deadlock' "$out/$neg.log"))"
+  if [ "$c" -ne 0 ] && grep -q -E "is violated|were violated|Deadlock reached" "$out/$neg.log"; then echo "$neg: failed as it must ($(grep -m 1 -E "violated|Deadlock" "$out/$neg.log"))"
+  elif [ "$c" -ne 0 ]; then echo "$neg: BROKEN, failed for another reason than a violation: $(grep -m 1 -E "Error" "$out/$neg.log")"; rc=1
   else echo "$neg: BLIND, the negative check passed (the model proves nothing)"; rc=1; fi
 done
 echo "logs: $out"
