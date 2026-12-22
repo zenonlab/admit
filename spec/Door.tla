@@ -1,4 +1,9 @@
 -------------------------------- MODULE Door --------------------------------
+\* counter-examples: DoorOld DoorEqualRank DoorOwnBan DoorHoldForever
+\* also-green: DoorCap1 DoorLimit
+\* anchored-by: crates/admit-decide/src/lib.rs a_waiting_request_gets_a_plan_whenever_one_exists
+\* covers: crates/admit/src/ crates/admit-decide/src/
+\* seconds: 600
 (***************************************************************************)
 (* The memory door's waiting rules (admit DESIGN.md section 12), checked   *)
 (* over EVERY job configuration of the constant size.                      *)

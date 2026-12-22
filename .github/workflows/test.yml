@@ -31,13 +31,15 @@ jobs:
   # (the rules of the 2026-12-19 deadlock) MUST fail, or the model proves nothing. TLC is pinned by its digest.
   model:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 — pinned 2026-12-04
+      # The checker of every model of the fleet (assay C37), pinned to a published commit.
+      - run: cargo install --locked --git https://github.com/zenonlab/assay --rev 98a1a6f2766d4feab88e2e4ca72a67dae205b83e assay
       - run: |
           curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
-          TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" sh spec/check.sh
+          TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" ~/.cargo/bin/assay model spec/Door.tla
   # Linux's hard ceiling is a systemd scope: proven as root (the system manager), where it is REQUIRED.
   linux-ceiling:
     runs-on: ubuntu-latest

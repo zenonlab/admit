@@ -191,5 +191,6 @@ ends red. The root + systemd ceiling job of the CI (`linux-ceiling`) can be repl
 `forge --conf forge-linux.conf build --tests -q -p admit` builds inside the Linux distribution (target in
 memory), then the `door` binary runs as root with `ADMIT_REQUIRE_CEILING=1`.
 The waiting rules are also model-checked with TLC (`spec/Door.tla`, every configuration of 3 jobs on 1 and 2
-units): `TLA2TOOLS=<tla2tools.jar> sh spec/check.sh` (Java 11 or later; CI job `model`, TLC pinned by digest).
+units): `assay model spec/Door.tla` (contract C37 of assay: the jar from `TLA2TOOLS` or assay's state folder, Java 11 or later;
+CI job `model`, TLC pinned by digest; the bench step `models` reruns it when the door's code changes).
 Today's rules pass; each negative check, one per cause of the 2026-12-19 deadlock, MUST fail.
