@@ -76,7 +76,8 @@ admit status
 admit jobs [--below P]
 ```
 
-`run` waits for room (unless `--no-wait`), runs the command under its ceiling and exits with its code; refused
+`run` waits for room (unless `--no-wait`), runs the command under its ceiling and exits with its code (killed by
+signal N on Unix: said on stderr, exit 128 + N); refused
 = exit 4, named on stderr (every number of the addition, the door's biggest holders, and the three biggest
 programs outside the door, each name summed over its processes: Windows private commit, Linux resident memory,
 macOS none); bad usage = 2. With `--yields`, a more important job's ask stops the command's

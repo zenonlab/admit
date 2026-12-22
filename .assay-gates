@@ -1,0 +1,4 @@
+file-size crates/admit-decide/src/lib.rs ceiling 1737 split pending, BACKLOG.md line "split every code file above 800 lines"
+file-size crates/admit-decide/src/plan.rs ceiling 811 split pending, BACKLOG.md line "split every code file above 800 lines"
+file-size crates/admit/src/lib.rs ceiling 1230 split pending, BACKLOG.md line "split every code file above 800 lines"
+file-size crates/admit/src/win.rs ceiling 1497 split pending, BACKLOG.md line "split every code file above 800 lines"

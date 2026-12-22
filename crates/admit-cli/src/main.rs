@@ -260,8 +260,18 @@ fn run(a: &Args) -> ExitCode {
                 break;
             }
         });
+        let name = a.name.clone();
         let waiter = std::thread::spawn(move || {
-            let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+            let (code, said) = child.wait().map_or((1, None), |s| {
+                #[cfg(unix)]
+                let signal = std::os::unix::process::ExitStatusExt::signal(&s);
+                #[cfg(not(unix))]
+                let signal = None;
+                admit::decide::ended(&name, s.code(), signal)
+            });
+            if let Some(said) = said {
+                eprintln!("{said}");
+            }
             let _ = tx.send(Some(code));
             child
         });

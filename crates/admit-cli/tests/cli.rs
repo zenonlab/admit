@@ -7,12 +7,13 @@ use std::process::{Command, Stdio};
 
 const ROLE: &str = "ADMIT_CLI_ROLE";
 
-/// `exit:<n>` exits n; `yield:<file>` holds its room the first time (until stopped), then exits 0;
+/// `exit:<n>` exits n; `abort` dies of a signal (Unix); `yield:<file>` holds its room the first time (until stopped), then exits 0;
 /// `eat:<MB>` commits and touches that much memory, then exits 0 (dies if the ceiling refuses it).
 #[test]
 fn role() {
     match std::env::var(ROLE).as_deref() {
         Ok(r) if r.starts_with("exit:") => std::process::exit(r[5..].parse().unwrap()),
+        Ok("abort") => std::process::abort(),
         // `cores:<n>`: exits 0 only when admit told it n cores.
         Ok(r) if r.starts_with("cores:") => {
             let told = |v: &str| std::env::var(v).ok().as_deref() == Some(&r[6..]);
@@ -283,6 +284,13 @@ fn the_program_is_the_same_door() {
     // The command's own exit code passes through.
     let o = admit(&base).args(["run", "--max", "256", "--"]).args(role_args(&me)).env(ROLE, "exit:7").output().unwrap();
     assert_eq!(o.status.code(), Some(7));
+    // A command killed by a signal is said, with the shell's code: never a silent 1 (2026-12-22, QEMU on a runner).
+    #[cfg(unix)]
+    {
+        let o = admit(&base).args(["run", "--name", "crasher", "--max", "256", "--"]).args(role_args(&me)).env(ROLE, "abort").output().unwrap();
+        assert_eq!(o.status.code(), Some(134), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("admit: crasher: killed by signal 6 (exit 134)"), "{}", String::from_utf8_lossy(&o.stderr));
+    }
     // --cores: the range is decided by the same door and told in ADMIT_CORES; a bad range is usage, the impossible
     // refused by name (exit 4).
     let o = admit(&base).args(["run", "--max", "256", "--cores", "1-1", "--cores-var", "MY_JOBS", "--"]).args(role_args(&me)).env(ROLE, "cores:1").output().unwrap();
