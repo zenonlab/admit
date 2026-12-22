@@ -350,3 +350,43 @@ fn without_a_machine_file_the_floor_is_sized_on_this_machine() {
     assert!(text.contains(&format!("floor {floor} MB")), "floor sized on this machine ({floor} MB): {text}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Linux: the job lives in its own systemd scope, outside the service that started `admit run`. Stopping that service
+/// stops the job and frees its room (2026-12-22: the job went on, the next one waited 600 s for its place). Root only
+/// (CI job with ADMIT_REQUIRE_CEILING), like every test of a real scope.
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_the_service_stops_the_job_it_started() {
+    if std::env::var_os("ADMIT_REQUIRE_CEILING").is_none() {
+        eprintln!("not measured: needs root and systemd (ADMIT_REQUIRE_CEILING=1)");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("admit-service-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
+    let (unit, mark) = (format!("admit-service-{}", std::process::id()), base.join("started"));
+    let env = |k: &str, v: String| format!("--setenv={k}={v}");
+    let started = Command::new("systemd-run")
+        .args(["--quiet", "--collect", &format!("--unit={unit}")])
+        .arg(env("ADMIT_MACHINE_CONF", base.join("machine.conf").display().to_string()))
+        .arg(env("ADMIT_LEDGER", base.join("ledger").display().to_string()))
+        .arg(env(ROLE, format!("yield:{}", mark.display())))
+        .arg(env!("CARGO_BIN_EXE_admit"))
+        .args(["run", "--name", "served", "--max", "64", "--"])
+        .args(role_args(&me()))
+        .status()
+        .unwrap();
+    assert!(started.success(), "the service did not start");
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !done() {
+            assert!(t.elapsed().as_secs() < 20, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    until("the job never started", &|| mark.exists());
+    assert!(Command::new("systemctl").args(["stop", &unit]).status().unwrap().success());
+    until("the job outlived its service: its room is held by nobody", &|| !String::from_utf8_lossy(&admit(&base).arg("status").output().unwrap().stdout).contains("served"));
+    let _ = std::fs::remove_dir_all(&base);
+}

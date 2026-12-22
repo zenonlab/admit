@@ -55,3 +55,7 @@ jobs:
       - run: cargo test -p admit --test boxes --locked -q -- --test-threads=1 a_capped_slice_holds_its_processes_together
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env ADMIT_REQUIRE_CEILING=1
+      # A service that is stopped takes the job it started with it: its scope lives outside that service.
+      - run: cargo test -p admit-cli --test cli --locked -q -- --test-threads=1 stopping_the_service_stops_the_job_it_started
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env ADMIT_REQUIRE_CEILING=1

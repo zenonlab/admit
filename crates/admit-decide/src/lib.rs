@@ -11,7 +11,7 @@
 
 pub mod cores;
 mod jobs;
-pub use jobs::{ended, listed_as_work};
+pub use jobs::{ended, listed_as_work, service_of};
 pub mod plan;
 
 use std::fmt;

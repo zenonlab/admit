@@ -18,6 +18,22 @@ pub fn ended(name: &str, code: Option<i32>, signal: Option<i32>) -> (i32, Option
     }
 }
 
+/// The service this process runs in, read from its `/proc/self/cgroup`, when the SAME manager makes the job's
+/// scope (`root`: the system manager, otherwise the user's own): the scope is bound to it, so stopping the service
+/// stops the job. `None` = not in a service of that manager (a terminal, a desktop session, a container without
+/// systemd): nothing to follow.
+///
+/// 🛑 A scope lives OUTSIDE the cgroup of whoever asked for it: without this link, `systemctl stop` of the service
+/// killed `admit run` alone and its job went on, holding its memory and its cores with nobody left to stop it
+/// (2026-12-22: a VM stopped that way kept its place, the next one waited 600 s at the door and gave up).
+pub fn service_of(cgroup: &str, root: bool) -> Option<&str> {
+    let path = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let (above, unit) = path.rsplit_once('/')?;
+    // `user@<uid>.service` holds a user's manager: what is under it is that manager's, itself is the system's.
+    let users = above.split('/').any(|p| p.starts_with("user@"));
+    (unit.ends_with(".service") && !unit.starts_with("user@") && users != root).then_some(unit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,5 +51,25 @@ mod tests {
         assert_eq!(ended("bench VM", Some(7), None), (7, None));
         assert_eq!(ended("bench VM", None, Some(11)), (139, Some("admit: bench VM: killed by signal 11 (exit 139)".into())));
         assert_eq!(ended("bench VM", None, None), (1, None));
+    }
+
+    #[test]
+    fn a_job_follows_the_service_of_the_manager_that_makes_its_scope() {
+        let system = "0::/system.slice/bench-vm.service\n";
+        let user = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ai.service\n";
+        assert_eq!(service_of(system, true), Some("bench-vm.service"));
+        assert_eq!(service_of(user, false), Some("ai.service"));
+        // Another manager's unit is unknown to this one: named, the scope would be refused.
+        assert_eq!(service_of(user, true), None);
+        assert_eq!(service_of(system, false), None);
+        // Old hierarchies listed first are skipped, the unified line is the one systemd owns.
+        assert_eq!(service_of("1:name=systemd:/x.service\n0::/system.slice/a.service\n", true), Some("a.service"));
+    }
+
+    #[test]
+    fn nothing_to_follow_outside_a_service() {
+        for cgroup in ["0::/user.slice/user-1000.slice/session-2.scope\n", "0::/user.slice/user-1000.slice/user@1000.service\n", "0::/\n", "", "1:cpu:/a.service\n"] {
+            assert_eq!((service_of(cgroup, true), service_of(cgroup, false)), (None, None), "{cgroup:?}");
+        }
     }
 }

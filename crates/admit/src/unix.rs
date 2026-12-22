@@ -394,6 +394,11 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             // The rank's kernel weight (DESIGN.md section 10): the human's work gets the cores first. ⚠️ NEVER a
             // CPUQuota: a capped job is slower even on an idle machine.
             c.arg(format!("--property=CPUWeight={}", admit_decide::cores::linux_cpu_weight(req.priority)));
+            // Stopping the service this runs in stops the job too (Windows: the job object dies with its holder).
+            let mine = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+            if let Some(service) = admit_decide::service_of(&mine, root) {
+                c.arg(format!("--property=BindsTo={service}")).arg(format!("--property=After={service}"));
+            }
             c.arg("--").arg(program);
             (c, Plan(Some(unit)))
         }
