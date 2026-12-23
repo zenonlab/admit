@@ -49,7 +49,15 @@ Attacks measured on a real Windows desktop (2026-12-09), each one a test:
   desktop), so any one family may take all the free room; the kernel warns halfway and the room is split
   again: a runaway halves the room at each warning and is stopped when none is left. A program in no job never
   joins a box nested in a foreign job (it would die with that job). The door's own jobs are never boxed again
-  and their promise is kept out of the room.
+  and what they may still take is kept out of the room.
+- The door's promise taken off a room already made safe (2026-12-23, a sentinel restarted beside a build): nothing
+  was left, every program was capped at what it held and died at once. Answer: one pure sum (`room::Room::plan`)
+  takes the promise off BEFORE the guarantee (what the session holds + the floor, bounded by the memory really
+  left), and a box near its cap has the room planned again (`on_short`), never a plan older than the job it kept
+  room for. Whatever the plan was worth, the last gate before the kernel (`Room::split`) gives the guarantee
+  again, on what is held and left there and then; a box takes its cap from a `Room` only, never a bare number.
+- A machine really short of memory: every program capped at what it held, all dead together. Answer: the one that
+  holds the most stops first, alone; every other keeps half of what is left (`Room::split`).
 - The shell boxed: watching the shell makes the kernel report IT as a new process, and the desktop was boxed.
   Answer: the shell and the sentinel are refused by `adopt`; a family already holding the shell is left
   uncapped (a process never leaves a job).
@@ -198,13 +206,13 @@ Built and tested:
 - admission by addition, kernel ceiling per job, relay by rank and yield, wait on kernel events, WSL units counted
   once, `--learn` (measured peak per name, never lowered, grown at the ceiling);
 - the planner (`admit_decide::plan`): caps that fit, measured reserve, curves, `allocate`, `unload_choice`,
-  `lend_allowed`, `sized_for_speed`, `safe_cap`, `descendants`, `overdue`, profiles, closed policy keys;
+  `lend_allowed`, `sized_for_speed`, `Room`, `descendants`, `overdue`, profiles, closed policy keys;
 - `admit sentinel`: Windows boxes holding every program of the user whose image is not in the OS's own directory,
   with what it started (`plan::boxed`), one box per job family sharing one total (`split_caps`); the shell, the
   sentinel and the door's own jobs never boxed (Windows' own pieces stay outside: attack "a full box freezes
   typing"), births boxed
   through the job completion port, low/high memory events, the cap re-planned at each event and never set under
-  what the box holds (`safe_cap`: attack "a sentinel starting on a big session fails every program at once");
+  what the box holds (`Room`: attack "a sentinel starting on a big session fails every program at once");
   Linux `user.slice` cap + oomd + PSI; no systemd = said NOT GUARANTEED; `--plan`; service files;
 - a job asked to give way and still running past `yield-grace` is stopped by the kernel (`enforce_yield`);
 - `admit run --learn` keeps a time-per-memory curve per name and starts the job at the size that makes it

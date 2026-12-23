@@ -14,9 +14,8 @@ pub struct Plan {
     pub swap_mb: u64,
     pub reserve_mb: u64,
     pub shell_mb: u64,
-    pub apps_mb: u64,
-    /// The session held more than its planned share: the cap was raised to its use + the floor (`safe_cap`).
-    pub raised: bool,
+    /// Raised to what the session holds + the floor when its planned share is under it.
+    pub apps: admit::decide::room::Room,
 }
 
 /// The shell's share when nothing measured it yet (a first boot): 512 MB.
@@ -32,21 +31,24 @@ pub fn decide() -> Result<Plan, String> {
     let shell_mb = admit::shell_need_mb().map_or(SHELL_FIRST_MB, |p| p + p / 4);
     let planned = plan::box_caps(ram_mb, reserve_mb, shell_mb, 0, policy.cap_of(Kind::Vm), policy.cap_of(Kind::RamDisk))
         .map_err(|over| format!("the boxes are {over} MB too big for this machine: lower `cap vm|ramdisk` or `reserve-system` in {}", admit::settings_path().display()))?;
-    let (apps_mb, raised) = plan::safe_cap(planned, admit::session_now_mb().unwrap_or(0), settings.floor_mb);
-    Ok(Plan { policy, ram_mb, swap_mb, reserve_mb, shell_mb, apps_mb, raised })
+    // Linux: the door's jobs live in the same slice as the programs, their use is already under this one cap.
+    let (promised, left) = if cfg!(windows) { (admit::holders(&settings).iter().map(admit::decide::Held::may_grow_mb).sum(), admit::memory_left_mb()) } else { (0, None) };
+    let apps = admit::decide::room::Room::plan(planned, promised, admit::session_now_mb().unwrap_or(0), left, settings.floor_mb);
+    Ok(Plan { policy, ram_mb, swap_mb, reserve_mb, shell_mb, apps })
 }
 
 pub fn describe(p: &Plan) -> String {
     format!(
-        "profile {} · RAM {} MB · swap {} MB · system reserve {} MB · shell {} MB · applications box {} MB · lend {}",
+        "profile {} · RAM {} MB · swap {} MB · system reserve {} MB · shell {} MB · applications box {} MB · lend {}{}",
         p.policy.profile.word(),
         p.ram_mb,
         p.swap_mb,
         p.reserve_mb,
         p.shell_mb,
-        p.apps_mb,
-        if plan::lend_allowed(p.policy.lend, p.swap_mb, cfg!(target_os = "linux")) { "yes" } else { "no" }
-    ) + if p.raised { " · RAISED to what the session holds + the floor (the session is bigger than its share now)" } else { "" }
+        p.apps.mb(),
+        if plan::lend_allowed(p.policy.lend, p.swap_mb, cfg!(target_os = "linux")) { "yes" } else { "no" },
+        if p.apps.raised() { " · RAISED to what the session holds + the floor (the session is bigger than its share now)" } else { "" }
+    )
 }
 
 /// `Some(true)` = `--plan` (print, change nothing), `Some(false)` = hold the boxes, `None` = not understood.
@@ -89,13 +91,20 @@ fn relieve(p: &Plan) {
 
 #[cfg(windows)]
 fn hold(p: &Plan) -> ExitCode {
-    let bx = match admit::AppsBox::open("Local\\admit-apps", p.apps_mb) {
+    let bx = match admit::AppsBox::open("Local\\admit-apps", p.apps) {
         Ok(b) => std::sync::Arc::new(b),
         Err(e) => {
             eprintln!("admit sentinel: applications box: {e}");
             return ExitCode::from(1);
         }
     };
+    // A box near its cap: the room is measured again before any program is refused memory.
+    let again = std::sync::Arc::downgrade(&bx);
+    bx.on_short(move || {
+        if let Some(b) = again.upgrade() {
+            replan(&b);
+        }
+    });
     let shell = admit::shell_pid();
     let mut keep = vec![std::process::id()];
     keep.extend(shell);
@@ -150,8 +159,8 @@ fn replan(bx: &admit::AppsBox) {
     match decide() {
         Ok(p) => {
             bx.set_door(&admit::door_jobs());
-            if let Err(e) = bx.set_cap(p.apps_mb) {
-                eprintln!("admit sentinel: cap {}: {e}", p.apps_mb);
+            if let Err(e) = bx.set_room(p.apps) {
+                eprintln!("admit sentinel: cap {}: {e}", p.apps.mb());
             }
             println!("{}", describe(&p));
         }
@@ -161,7 +170,7 @@ fn replan(bx: &admit::AppsBox) {
 
 #[cfg(target_os = "linux")]
 fn hold(p: &Plan) -> ExitCode {
-    let user = vec![format!("MemoryMax={}M", p.apps_mb + p.shell_mb), "ManagedOOMMemoryPressure=kill".to_string()];
+    let user = vec![format!("MemoryMax={}M", p.apps.mb() + p.shell_mb), "ManagedOOMMemoryPressure=kill".to_string()];
     let system = vec![format!("MemoryLow={}M", p.reserve_mb)];
     if std::path::Path::new("/run/systemd/system").is_dir() {
         for (slice, props) in [("user.slice", &user), ("system.slice", &system)] {
@@ -185,7 +194,7 @@ fn hold(p: &Plan) -> ExitCode {
         if pressure.wait(-1) {
             relieve(p);
             if let Ok(n) = decide() {
-                let _ = admit::set_slice("user.slice", &[format!("MemoryMax={}M", n.apps_mb + n.shell_mb)]);
+                let _ = admit::set_slice("user.slice", &[format!("MemoryMax={}M", n.apps.mb() + n.shell_mb)]);
                 println!("{}", describe(&n));
             }
         }

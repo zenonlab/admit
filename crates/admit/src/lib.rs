@@ -561,10 +561,10 @@ pub fn holders(settings: &Settings) -> Vec<Held> {
     held_from(&live_entries(&ledger_dir()), settings).0
 }
 
-/// The jobs the door already holds under their own kernel ceiling: (job name, promised MB). The sentinel never
-/// boxes them a second time and keeps their promise out of the applications' room (DESIGN.md section 3).
-pub fn door_jobs() -> Vec<(Option<String>, u64)> {
-    live_entries(&ledger_dir()).into_iter().map(|(_, _, e)| (e.key.clone(), e.max_mb.saturating_add(e.beside_mb))).collect()
+/// The kernel names of the jobs the door already holds under their own ceiling: the sentinel never boxes them
+/// again. What they may still take is `holders`, kept out of the applications' room (`decide::room::Room`).
+pub fn door_jobs() -> Vec<String> {
+    live_entries(&ledger_dir()).into_iter().filter_map(|(_, _, e)| e.key).collect()
 }
 
 /// Asks running jobs to give `need_mb` back for a job of rank `asker` (the sentinel under memory pressure,

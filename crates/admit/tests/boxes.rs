@@ -11,6 +11,12 @@ fn me() -> std::path::PathBuf {
     std::env::current_exe().unwrap()
 }
 
+/// A small box of a test: that much and no guarantee past it.
+#[cfg(windows)]
+fn exactly(mb: u64) -> admit::decide::room::Room {
+    admit::decide::room::Room::plan(mb, 0, 0, None, 0)
+}
+
 fn role_cmd(role: &str) -> Command {
     let mut c = Command::new(me());
     c.args(["--exact", "role", "--quiet", "--nocapture"]).env(ROLE, role);
@@ -99,7 +105,7 @@ fn role() {
 #[test]
 fn a_full_box_stops_its_program_never_the_shell() {
     let name = format!("Local\\admit-box-test-{}", std::process::id());
-    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, 96).unwrap());
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, exactly(96)).unwrap());
     // The shell waits long enough for the kernel's report to box its child before it eats.
     let mut shell = role_cmd("shell:400:300").spawn().unwrap();
     bx.watch(shell.id()).unwrap();
@@ -121,7 +127,7 @@ fn a_full_box_stops_its_program_never_the_shell() {
     assert!(t.join().unwrap() >= 1, "the kernel reported the eater's birth");
     assert!(bx.peak_mb().unwrap() >= 96, "the box reached its cap: {:?}", bx.peak_mb());
     // The cap moves live.
-    bx.set_cap(512).unwrap();
+    bx.set_room(exactly(512)).unwrap();
 }
 
 /// Attack measured on a real desktop: a kernel object's name dies with its last handle, so a restarted sentinel
@@ -134,12 +140,12 @@ fn a_restarted_sentinel_finds_its_boxes_again() {
     let mut shell = role_cmd("late:3000:1").spawn().unwrap();
     let mut app = role_cmd("late:3000:1").spawn().unwrap();
     {
-        let first = admit::AppsBox::open(&name, 256).unwrap();
+        let first = admit::AppsBox::open(&name, exactly(256)).unwrap();
         first.watch(shell.id()).unwrap();
         first.adopt(app.id()).unwrap();
         assert!(first.holds(app.id()));
     }
-    let second = admit::AppsBox::open(&name, 256).unwrap();
+    let second = admit::AppsBox::open(&name, exactly(256)).unwrap();
     assert!(second.holds(app.id()), "the box was lost with the first sentinel's handles");
     let _ = app.kill();
     let _ = shell.kill();
@@ -160,7 +166,7 @@ fn a_program_already_in_a_job_of_its_own_is_boxed_in_its_family() {
     }
     use std::os::windows::io::AsRawHandle;
     let name = format!("Local\\admit-family-test-{}", std::process::id());
-    let bx = admit::AppsBox::open(&name, 96).unwrap();
+    let bx = admit::AppsBox::open(&name, exactly(96)).unwrap();
     // Small first: it fits; then the same family asks more than the total.
     for (mb, fits) in [(16, true), (300, false)] {
         let mut child = role_cmd(&format!("late:600:{mb}")).spawn().unwrap();
@@ -181,7 +187,7 @@ fn a_program_already_in_a_job_of_its_own_is_boxed_in_its_family() {
 #[test]
 fn a_runaway_family_grows_to_the_shared_total_and_no_further() {
     let name = format!("Local\\admit-runaway-test-{}", std::process::id());
-    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, 512).unwrap());
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, exactly(512)).unwrap());
     let events = std::sync::Arc::clone(&bx);
     // The port's warnings are served while the runaway grows (the sentinel's thread does this).
     std::thread::spawn(move || while events.next_born(3_000).is_some() {});
@@ -191,6 +197,81 @@ fn a_runaway_family_grows_to_the_shared_total_and_no_further() {
     let said = String::from_utf8_lossy(&out.stdout);
     let grew: u64 = said.lines().find(|l| l.starts_with("grew ")).unwrap_or_default().trim_start_matches("grew ").trim_end_matches(" MB").parse().expect(&said);
     assert!((256..=512).contains(&grew), "grew {grew} MB under a total of 512: halfway warnings must hand it the rest, never more");
+}
+
+/// Programs of ONE job share ONE box: a box each would use up the family slots, and past the last one a program
+/// runs without any cap.
+#[cfg(windows)]
+#[test]
+fn programs_of_one_job_share_one_box() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attr: *mut c_void, name: *const u16) -> *mut c_void;
+        fn OpenJobObjectW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, p: *mut c_void) -> i32;
+    }
+    use std::os::windows::io::AsRawHandle;
+    let name = format!("Local\\admit-share-test-{}", std::process::id());
+    let bx = admit::AppsBox::open(&name, exactly(256)).unwrap();
+    // SAFETY: an unnamed job of this test, closed with the process.
+    let own = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    let mut kids: Vec<_> = (0..2).map(|_| role_cmd("late:3000:1").spawn().unwrap()).collect();
+    for k in &kids {
+        // SAFETY: both handles live as long as this loop.
+        assert_ne!(unsafe { AssignProcessToJobObject(own, k.as_raw_handle().cast()) }, 0);
+        bx.adopt(k.id()).unwrap();
+        assert!(bx.holds(k.id()));
+    }
+    let there = |n: u32| {
+        let w: Vec<u16> = format!("{name}-f{n}\0").encode_utf16().collect();
+        // SAFETY: a NUL-terminated name, query access.
+        !unsafe { OpenJobObjectW(0x0004, 0, w.as_ptr()) }.is_null()
+    };
+    assert!(there(0) && !there(1), "one box for the job, not one per program");
+    for k in &mut kids {
+        let _ = k.kill();
+        let _ = k.wait();
+    }
+}
+
+/// Attack of 2026-12-23: a plan worth nothing (here made before the program held anything: 512 MB for one that needs 800) capped every
+/// program at what it held. The last gate counts again what is held and left: the program goes on.
+#[cfg(windows)]
+#[test]
+fn a_plan_worth_nothing_never_stops_a_program() {
+    let name = format!("Local\\admit-zero-test-{}", std::process::id());
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, admit::decide::room::Room::plan(0, 0, 0, None, 512)).unwrap());
+    let events = std::sync::Arc::clone(&bx);
+    std::thread::spawn(move || while events.next_born(3_000).is_some() {});
+    let child = role_cmd("grow:500:4:800").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    bx.adopt(child.id()).expect("boxed");
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("grew 800 MB"), "stopped by an old plan with memory left: {said}");
+}
+
+/// Attack of 2026-12-23: the boxes kept a plan made while a build held its promise, long after the build ended, and
+/// every program was refused memory the machine had. A box near its cap has the room planned again first.
+#[cfg(windows)]
+#[test]
+fn a_box_running_short_is_planned_again_before_it_refuses() {
+    let name = format!("Local\\admit-short-test-{}", std::process::id());
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, exactly(96)).unwrap());
+    let again = std::sync::Arc::downgrade(&bx);
+    bx.on_short(move || {
+        if let Some(b) = again.upgrade() {
+            b.set_door(&[]);
+            b.set_room(exactly(1024)).unwrap();
+        }
+    });
+    let events = std::sync::Arc::clone(&bx);
+    std::thread::spawn(move || while events.next_born(3_000).is_some() {});
+    let child = role_cmd("grow:500:4:300").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    bx.adopt(child.id()).expect("boxed");
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("grew 300 MB"), "refused under a stale plan of 96 MB: {said}");
 }
 
 /// The same attack on Linux, through systemd (DESIGN.md section 3): a slice capped by MemoryMax holds every

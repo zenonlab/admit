@@ -612,15 +612,6 @@ pub fn sized_for_speed(base: u64, top: u64, room: u64, curve: &Curve, rank: u8, 
     allocate(room, &[w], 256, min_gain_s_per_gb, 0)[0].max(base)
 }
 
-/// The cap actually set on a box that already holds `using_mb` (attack, DESIGN.md section 3: a sentinel starting
-/// on a session already bigger than its planned share would make EVERY program of it fail at once). Never below
-/// what it holds plus `floor_mb` of room. `true` = the planned cap was raised: the invariant does not hold right
-/// now, said by the caller, and the box shrinks back as the session gives memory back (re-planned at each event).
-pub fn safe_cap(planned_mb: u64, using_mb: u64, floor_mb: u64) -> (u64, bool) {
-    let least = using_mb.saturating_add(floor_mb);
-    if planned_mb >= least { (planned_mb, false) } else { (least, true) }
-}
-
 #[cfg(test)]
 mod plan_tests {
     use super::*;
@@ -711,13 +702,6 @@ mod plan_tests {
         assert!((2500..4000).contains(&got), "{got}");
         let flat = curve(&[(1000, 50.0), (2500, 50.0), (4000, 50.0)]);
         assert_eq!(sized_for_speed(1000, 4000, 9000, &flat, 1, 1.0), 1000, "memory that buys nothing is not taken");
-    }
-
-    #[test]
-    fn a_box_is_never_capped_under_what_it_already_holds() {
-        assert_eq!(safe_cap(14000, 8000, 1024), (14000, false));
-        assert_eq!(safe_cap(14000, 13500, 1024), (14524, true), "every program would fail at once");
-        assert_eq!(safe_cap(0, u64::MAX, 1), (u64::MAX, true), "never wraps");
     }
 
     #[test]

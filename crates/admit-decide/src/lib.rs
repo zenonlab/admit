@@ -1,5 +1,4 @@
-//! admit's PURE decisions: the addition, the machine file, the ledger lines. No I/O: every input is a
-//! value, so every rule is tested without a machine.
+//! admit's PURE decisions (the addition, the machine file, the ledger lines): no I/O, tested without a machine.
 //!
 //! The rule (the only one): a job of `want` MB starts only if
 //!     memory left >= what every running job and every reserved process may STILL take + want + floor.
@@ -11,10 +10,11 @@
 
 pub mod cores;
 pub mod guest;
-pub use guest::wsl_reads;
 mod jobs;
+pub use guest::wsl_reads;
 pub use jobs::{ended, listed_as_work, service_of};
 pub mod plan;
+pub mod room;
 
 use std::fmt;
 

@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use admit_decide::room::Room;
+
+mod warning;
 
 type HANDLE = *mut c_void;
 const INVALID: HANDLE = -1isize as HANDLE;
@@ -1023,17 +1026,20 @@ fn my_token_user() -> Option<Vec<u8>> {
 /// it nests there), and programs in no job (or in the watch job) share the boxes that are ours. The boxes share
 /// one total (`plan::split_caps`): any one family may take all the free room, the kernel warns halfway
 /// (notification limit on the port) and the room is split again; a family whose programs all exited is dropped.
-/// The door's own jobs (`admit run`, already under a kernel ceiling the door promised) are never boxed again and
-/// their promise is kept out of the room. 🛑 A program in no job NEVER joins a box nested in a foreign job: it would become
+/// The door's own jobs (`admit run`, already under a kernel ceiling the door promised) are never boxed again;
+/// what they hold is taken off the shared total, which counts the whole session. 🛑 A program in no job NEVER joins a box nested in a foreign job: it would become
 /// part of that program's job (and die with it if that job kills on close).
 pub struct AppsBox {
     name: String,
     watch: Owned,
     port: Owned,
-    total_mb: AtomicU64,
+    room: Mutex<Room>,
     boxes: Mutex<Vec<Family>>,
     door: Mutex<Vec<Owned>>,
-    promised_mb: AtomicU64,
+    /// What the door's jobs of this session held when the total was planned: in the total, never in a family.
+    door_mb: AtomicU64,
+    /// Plans the shared total afresh when a box runs short (`on_short`).
+    short: std::sync::OnceLock<Box<dyn Fn()>>,
     /// Never boxed: the watched shell and the sentinel itself. ⚠️ Attack measured on a real desktop: putting the
     /// shell in the watch job makes the kernel REPORT it as a new process on the port, and the births thread
     /// boxed the desktop. `adopt` refuses these pids; a family that already holds one is left uncapped (a
@@ -1059,21 +1065,8 @@ unsafe impl Send for AppsBox {}
 
 const MAX_FAMILIES: usize = 64;
 const JOB_ALL_ACCESS: u32 = 0x1F_001F;
-const NOTIFICATION_LIMIT_CLASS: i32 = 12;
 const MSG_JOB_MEMORY_LIMIT: u32 = 10;
 const MSG_NOTIFICATION_LIMIT: u32 = 11;
-
-#[repr(C)]
-#[derive(Default)]
-struct NotificationLimit {
-    io_read: u64,
-    io_write: u64,
-    job_time: i64,
-    job_memory: u64,
-    tolerance: u32,
-    tolerance_interval: u32,
-    flags: u32,
-}
 
 unsafe extern "system" {
     fn IsProcessInJob(p: HANDLE, job: HANDLE, result: *mut i32) -> i32;
@@ -1123,9 +1116,7 @@ fn clear_job_cap(job: HANDLE) -> io::Result<()> {
     if unsafe { SetInformationJobObject(job, EXTENDED_LIMIT_CLASS, (&x as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let n = NotificationLimit { tolerance: 1, tolerance_interval: 1, ..Default::default() };
-    // SAFETY: as above.
-    unsafe { SetInformationJobObject(job, NOTIFICATION_LIMIT_CLASS, (&n as *const NotificationLimit).cast(), std::mem::size_of::<NotificationLimit>() as u32) };
+    warning::set(job, None);
     Ok(())
 }
 
@@ -1138,22 +1129,20 @@ fn set_job_cap(job: HANDLE, cap_mb: u64, notify_mb: u64) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // The warning before the cap (Windows 8+). Lost or refused, the kernel's low-memory event still rebalances.
-    let n = NotificationLimit { job_memory: notify_mb.max(1) * MB as u64, tolerance: 1, tolerance_interval: 1, flags: LIMIT_JOB_MEMORY, ..Default::default() };
-    // SAFETY: a local of the documented size.
-    unsafe { SetInformationJobObject(job, NOTIFICATION_LIMIT_CLASS, (&n as *const NotificationLimit).cast(), std::mem::size_of::<NotificationLimit>() as u32) };
+    warning::set(job, Some(notify_mb));
     Ok(())
 }
 
 impl AppsBox {
-    /// Creates (or reopens) the box `name` (a kernel object name: `Local\...` for this session) sharing `cap_mb`.
-    pub fn open(name: &str, cap_mb: u64) -> io::Result<AppsBox> {
+    /// Creates (or reopens) the box `name` (a kernel object name: `Local\...` for this session) sharing `room`.
+    pub fn open(name: &str, room: Room) -> io::Result<AppsBox> {
         let err = || io::Error::last_os_error();
         // SAFETY: named objects created here and owned.
         let watch = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wide(OsStr::new(&format!("{name}-watch"))).as_ptr()) }).ok_or_else(err)?;
         // ERROR_ALREADY_EXISTS: reopened, its name is already kept alive.
         let watch_new = io::Error::last_os_error().raw_os_error() != Some(183);
         let port = Owned::new(unsafe { CreateIoCompletionPort(INVALID, std::ptr::null_mut(), 0, 1) }).ok_or_else(err)?;
-        let b = AppsBox { name: name.to_string(), watch, port, total_mb: AtomicU64::new(cap_mb), boxes: Mutex::new(Vec::new()), door: Mutex::new(Vec::new()), promised_mb: AtomicU64::new(0), never: Mutex::new(vec![std::process::id()]), keeper: Mutex::new(None), watch_new };
+        let b = AppsBox { name: name.to_string(), watch, port, room: Mutex::new(room), boxes: Mutex::new(Vec::new()), door: Mutex::new(Vec::new()), door_mb: AtomicU64::new(0), short: std::sync::OnceLock::new(), never: Mutex::new(vec![std::process::id()]), keeper: Mutex::new(None), watch_new };
         // A watch job reopened from a sentinel that died may keep its old port: births are then seen at the next
         // memory event only (said, never fatal).
         if !b.listen(b.watch.0, 0) {
@@ -1171,7 +1160,7 @@ impl AppsBox {
                 }
             }
         }
-        b.set_cap(cap_mb)?;
+        b.set_room(room)?;
         Ok(b)
     }
 
@@ -1192,24 +1181,25 @@ impl AppsBox {
 
     /// Changes the shared total live (the planner lends or takes back). Never under what a box holds: nothing is
     /// killed by this call.
-    pub fn set_cap(&self, cap_mb: u64) -> io::Result<()> {
-        self.total_mb.store(cap_mb, Ordering::SeqCst);
+    pub fn set_room(&self, room: Room) -> io::Result<()> {
+        *self.room.lock().unwrap_or_else(|e| e.into_inner()) = room;
         self.rebalance()
     }
 
-    /// The door's live jobs (`door_jobs`): never boxed again, their promise kept out of the room.
-    pub fn set_door(&self, jobs: &[(Option<String>, u64)]) {
-        let held: Vec<Owned> = jobs
-            .iter()
-            .filter_map(|(k, _)| k.as_deref())
-            // SAFETY: name NUL-terminated; the handle is owned (query access only).
-            .filter_map(|k| Owned::new(unsafe { OpenJobObjectW(0x0004, 0, wide(OsStr::new(k)).as_ptr()) }))
-            .collect();
+    /// The door's live jobs (`door_jobs`): never boxed again, what they hold now is not the families' room.
+    pub fn set_door(&self, jobs: &[String]) {
+        // SAFETY: name NUL-terminated; the handle is owned (query access only).
+        let held: Vec<Owned> = jobs.iter().filter_map(|k| Owned::new(unsafe { OpenJobObjectW(0x0004, 0, wide(OsStr::new(k)).as_ptr()) })).collect();
+        self.door_mb.store(held.iter().filter_map(|j| job_private_mb(j.0)).map(|(mb, _)| mb).sum(), Ordering::SeqCst);
         *self.door.lock().unwrap_or_else(|e| e.into_inner()) = held;
-        self.promised_mb.store(jobs.iter().map(|j| j.1).sum(), Ordering::SeqCst);
     }
 
-    /// Splits the total between the families by what each holds (`plan::split_caps`), the door's promise
+    /// `plan` (measure, `set_door`, `set_room`) runs when a box nears its cap. 🛑 Without it a build long over keeps its room.
+    pub fn on_short<F>(&self, plan: F) where F: Fn(), F: Send, F: Sync, F: 'static {
+        let _ = self.short.set(Box::new(plan));
+    }
+
+    /// Splits the total between the families by what each holds (`Room::split`: the last gate), what the door's jobs held
     /// taken off first; a family whose programs all exited is dropped.
     pub fn rebalance(&self) -> io::Result<()> {
         let mut boxes = self.boxes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1217,8 +1207,7 @@ impl AppsBox {
         let mut keep = read.iter().map(|r| r.is_none_or(|(_, n)| n > 0));
         boxes.retain(|_| keep.next().unwrap_or(true));
         let uses: Vec<u64> = read.iter().filter(|r| r.is_none_or(|(_, n)| n > 0)).map(|r| r.map_or(0, |(mb, _)| mb)).collect();
-        let total = self.total_mb.load(Ordering::SeqCst).saturating_sub(self.promised_mb.load(Ordering::SeqCst));
-        let caps = admit_decide::plan::split_caps(total, &uses);
+        let caps = self.room.lock().unwrap_or_else(|e| e.into_inner()).split(self.door_mb.load(Ordering::SeqCst), &uses, memory_left_mb());
         let never = self.never.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut first_err = None;
         for (f, (cap, notify)) in boxes.iter().zip(caps) {
@@ -1297,9 +1286,8 @@ impl AppsBox {
             }
             let foreign = in_job(h.0, std::ptr::null_mut()) && !in_job(h.0, self.watch.0);
             // SAFETY: handles owned; the kernel refuses a box outside the process's hierarchy, nothing else changes.
-            let never = self.never.lock().unwrap_or_else(|e| e.into_inner()).clone();
             // Never into a family that holds the shell: it is uncapped.
-            if boxes.iter().filter(|f| f.foreign == foreign && !job_holds_any(f.job.0, &never)).any(|f| unsafe { AssignProcessToJobObject(f.job.0, h.0) } != 0) {
+            if boxes.iter().filter(|f| f.foreign == foreign && !job_holds_any(f.job.0, &never_now)).any(|f| unsafe { AssignProcessToJobObject(f.job.0, h.0) } != 0) {
                 return Ok(());
             }
             if boxes.len() >= MAX_FAMILIES {
@@ -1314,10 +1302,7 @@ impl AppsBox {
             // SAFETY: a named job created here and owned.
             let job = Owned::new(unsafe { CreateJobObjectW(std::ptr::null_mut(), wide(OsStr::new(&format!("{}-{kind}{n}", self.name))).as_ptr()) }).ok_or_else(io::Error::last_os_error)?;
             self.keep_alive(job.0);
-            // Capped at once at what the process holds plus a little: the shared total is re-split right after.
-            let holds = process_private_mb(pid).unwrap_or(0);
-            set_job_cap(job.0, holds + 64, holds + 48)?;
-            // SAFETY: an EMPTY job: the kernel nests it in the process's own job.
+            // SAFETY: an EMPTY job, capped by the split right after: the kernel nests it in the process's own job.
             if unsafe { AssignProcessToJobObject(job.0, h.0) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1344,7 +1329,7 @@ impl AppsBox {
             match msg {
                 MSG_NEW_PROCESS => return Some(ov as usize as u32),
                 MSG_NOTIFICATION_LIMIT | MSG_JOB_MEMORY_LIMIT if key >= 1 => {
-                    let _ = self.rebalance();
+                    self.short.get().map_or_else(|| drop(self.rebalance()), |plan| plan());
                 }
                 _ => {}
             }
