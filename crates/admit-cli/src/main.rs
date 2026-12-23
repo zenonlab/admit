@@ -413,7 +413,7 @@ fn hold(args: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(why) => return usage_hold(&why),
     };
-    let Ok(me) = std::env::current_exe() else { return usage_hold("cannot find admit itself") };
+    let Ok(me) = admit::own_exe() else { return usage_hold("cannot find admit itself") };
     let req = lease_request(&a);
     let HoldArgs { name, mb, release, .. } = &a;
     let (mut child, hold) = match admit::run(&req, &me, |c| {

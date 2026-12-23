@@ -273,7 +273,8 @@ fn door() {
     // "Whatever fits" between 500 MB and 1 200 MB: on any test machine that is the whole 1 200 (room is GBs).
     let mut under = admit::run(&admit::Request { min_mb: Some(500), ..req("under", 1_200, false) }, &me, child("eat:400")).expect("admitted");
     assert_eq!(under.hold().max_mb(), 1_200, "fit gave less than the room allows");
-    assert!(under.wait().unwrap().success(), "a job under its ceiling failed");
+    let ended = under.wait().unwrap();
+    assert!(ended.success(), "a job under its ceiling failed: {ended}, peak {:?} MB, memory left {:?} MB", under.hold().peak_mb(), admit::memory_left_mb());
     case(5);
     // 5. The peak, as the kernel counts it: Windows keeps it after the exit (Linux only while the job runs),
     //    the REFUSED try included (measured 06/12/2026: eat 300 under 64 => peak 301): peak > ceiling = it hit it.

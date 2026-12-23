@@ -26,6 +26,11 @@ pub use admit_decide::{Held, Refusal, Settings};
 /// The pure decisions, for callers that size a job themselves (`admit` the program: learned ceilings).
 pub use admit_decide as decide;
 
+mod exe;
+mod listing;
+pub use exe::own_exe;
+pub use listing::{Running, running};
+
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -552,37 +557,6 @@ pub fn ledger_identity() -> String {
 /// Everything that may still grow right now: running jobs of the ledger and reserved processes present.
 pub fn holders(settings: &Settings) -> Vec<Held> {
     held_from(&live_entries(&ledger_dir()), settings).0
-}
-
-/// A running job of the ledger, for a human or a tool asking what is still held.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Running {
-    pub name: String,
-    pub pid: u32,
-    pub priority: u8,
-    pub yields: bool,
-    /// Seconds since its entry was written (its start); `None` when the system cannot tell.
-    pub age_s: Option<u64>,
-    /// Cores it was given; `None` = undeclared (counted by the door as none).
-    pub cores: Option<u32>,
-    /// A LEASE (`admit hold`): memory declared, held outside any process, no work running.
-    pub lease: bool,
-}
-
-/// The jobs running through the door now (dead entries removed), oldest pid first.
-pub fn running() -> Vec<Running> {
-    live_entries(&ledger_dir())
-        .into_iter()
-        .map(|(path, pid, e)| Running {
-            name: e.name,
-            pid,
-            priority: e.rank.priority,
-            yields: e.rank.yields,
-            age_s: fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()),
-            cores: e.cores,
-            lease: lease_mark(&path).exists(),
-        })
-        .collect()
 }
 
 /// The jobs the door already holds under their own kernel ceiling: (job name, promised MB). The sentinel never
