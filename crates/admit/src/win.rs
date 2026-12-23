@@ -17,13 +17,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 mod boxes;
+mod kernel;
 mod processes;
 mod warning;
+mod wsl;
 
 pub use boxes::{APPS_BOX, AppsBox, let_go};
 use boxes::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+pub use kernel::Kernel;
 pub use processes::{parents, programs_named};
 use processes::{each_process, each_process_parent, image_of};
+pub use wsl::wsl_head;
 
 type HANDLE = *mut c_void;
 const INVALID: HANDLE = -1isize as HANDLE;
@@ -504,46 +508,6 @@ unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
 }
 
-/// The memory of systemd units of ONE WSL distribution (`Request::wsl_unit`): each cgroup's `memory.current`, all
-/// in ONE `wsl.exe -d <distro> -u root -e head -v -n 1 <file>...` (`admit_decide::wsl_reads` groups them: one start
-/// per distribution, never per job, since this runs under the machine lock). Each name is ONE argument, validated by
-/// `admit_decide::parse_wsl_unit`; never a shell. Blocks parsed by file name (`parse_head_blocks`): a missing file
-/// leaves its unit out (counted whole), never shifts a value. Time declared: wsl.exe answers in about 0.2 s, and a
-/// WSL that does not answer is undecidable from here (alive or frozen) ⇒ 5 s, then nothing = all counted whole.
-/// Returns head's whole text (memory AND processor files of every unit, one start): the caller parses it.
-pub fn wsl_head(distro: &str, files: &[String]) -> String {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(mut child) = Command::new("wsl.exe")
-        .args(["-d", distro, "-u", "root", "-e", "head", "-v", "-n", "1"])
-        .args(files)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    else {
-        return String::new();
-    };
-    let Some(mut out) = child.stdout.take() else { return String::new() };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = io::Read::read_to_string(&mut out, &mut s);
-        let _ = tx.send(s);
-    });
-    let text = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return String::new();
-        }
-    };
-    // A missing file makes head exit non-zero while the others are printed: the blocks decide, not the code.
-    let _ = child.wait();
-    text
-}
-
 /// A ledger job's processor time (user + kernel, every process it ever held), ms: the kernel's own count of the
 /// job object (`key` = its name). Never a name list, never a sampled guess. Unreadable = `None` (never idle).
 pub fn job_cpu_ms(_pid: u32, key: Option<&str>) -> Option<u64> {
@@ -578,6 +542,11 @@ pub fn job_used_mb(_pid: u32, key: Option<&str>) -> Option<u64> {
         total += process_private_mb(*id as u32)?;
     }
     Some(total)
+}
+
+/// What presses on a job's ceiling: all it holds (Windows counts what is committed, nothing of it can be dropped).
+pub fn job_pressing_mb(pid: u32, key: &str) -> Option<u64> {
+    job_used_mb(pid, Some(key))
 }
 
 /// The machine lock: a Global named mutex derived from the ledger folder (two ledgers never share it).
@@ -627,26 +596,6 @@ impl Drop for MachineLock {
     fn drop(&mut self) {
         // SAFETY: we own the mutex (taken in `take`).
         unsafe { ReleaseMutex((self.0).0) };
-    }
-}
-
-/// The job object holding a running job; closing it ends the tree (KILL_ON_JOB_CLOSE).
-pub struct Kernel(Owned);
-
-impl Kernel {
-    /// PeakJobMemoryUsed of the job (MB): the most its processes ever committed at once, kept by the kernel
-    /// for the job's whole life, read after the exit too.
-    pub fn peak_mb(&self, _pid: u32) -> Option<u64> {
-        let mut info = ExtendedLimit::default();
-        // SAFETY: our open job handle; `info` is a local of the exact size passed.
-        let ok = unsafe { QueryInformationJobObject((self.0).0, EXTENDED_LIMIT_CLASS, (&mut info as *mut ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32, std::ptr::null_mut()) };
-        (ok != 0).then(|| info.peak_job_memory as u64 / (1024 * 1024))
-    }
-
-    /// Did the job hit its ceiling? The kernel's peak counts the REFUSED commit too (measured 06/12/2026: a
-    /// child trying 300 MB under a 64 MB job => PeakJobMemoryUsed 301 MB), so peak > ceiling = a try refused.
-    pub fn hit(&self, pid: u32, max_mb: u64) -> Option<bool> {
-        self.peak_mb(pid).map(|p| p > max_mb)
     }
 }
 

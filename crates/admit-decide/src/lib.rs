@@ -9,9 +9,10 @@
 #![forbid(unsafe_code)]
 
 pub mod cores;
+pub mod grow;
 pub mod guest;
 mod jobs;
-pub use guest::wsl_reads;
+pub use guest::{cgroup_bytes_to_mb, wsl_reads, wsl_unit_cgroup_file};
 pub use jobs::{BUILD_MARK, build_of, ended, listed_as_work, older_build, service_of, signal_target};
 pub mod plan;
 pub mod room;
@@ -214,13 +215,19 @@ impl Settings {
 /// The largest floor when the machine file is absent: 3 GB for the human (enough for a desktop and a browser).
 pub const DEFAULT_FLOOR_MB: u64 = 3072;
 
-/// The floor when the machine file is absent, SIZED ON THE MACHINE: an eighth of its RAM, at most
-/// `DEFAULT_FLOOR_MB`; RAM unreadable = `DEFAULT_FLOOR_MB`.
+/// The smallest floor when the machine file is absent, MEASURED 2026-12-23 on five virtual machines (2 GB with 1 and 2
+/// cores, 4, 8 and 16 GB): opening a browser and a terminal on a running desktop took 335, 322, 350, 275 and 173 MB,
+/// whatever the RAM. An eighth of 2 GB (256) was under it: a build admitted there left no room to open them.
+pub const SMALLEST_FLOOR_MB: u64 = 384;
+
+/// The floor when the machine file is absent, SIZED ON THE MACHINE: an eighth of its RAM, at least
+/// `SMALLEST_FLOOR_MB` (never more than a quarter of the RAM), at most `DEFAULT_FLOOR_MB`; RAM unreadable =
+/// `DEFAULT_FLOOR_MB`.
 /// ⚠️ NEVER a fixed floor alone: on a 2 GB machine 3072 MB is more than all its RAM, and the door refused every
 /// job, even 64 MB, forever (a fresh Linux install on a 2 GB trial machine, measured). A machine with 24 GB or
 /// more keeps exactly the old 3072.
 pub fn default_floor_mb(ram_mb: Option<u64>) -> u64 {
-    ram_mb.filter(|r| *r > 0).map_or(DEFAULT_FLOOR_MB, |r| (r / 8).min(DEFAULT_FLOOR_MB))
+    ram_mb.filter(|r| *r > 0).map_or(DEFAULT_FLOOR_MB, |r| (r / 8).max(SMALLEST_FLOOR_MB.min(r / 4)).min(DEFAULT_FLOOR_MB))
 }
 
 /// A job quiet for this long is idle (DESIGN.md section 12): long enough that a build between two crates or a VM
@@ -552,7 +559,7 @@ pub fn parse_claim_name(file: &str) -> Option<(u32, u64)> {
 /// The claims a request of `priority` must count: only those of a STRICTLY higher priority (equals queue on
 /// the kernel's wake-ups, as before ranks existed). Each is held whole: nothing of it is used yet.
 pub fn claims_above(priority: u8, claims: &[(u64, u8, String)]) -> Vec<Held> {
-    claims.iter().filter(|(_, p, _)| *p > priority).map(|(w, p, n)| Held { name: format!("{n} (waiting, priority {p})"), max_mb: *w, used_mb: Some(0) }).collect()
+    grow::claims_from(u16::from(priority) + 1, claims)
 }
 
 /// A running job that may be asked to give way: its index in the `held` list given to `yield_plan`, its rank
@@ -854,22 +861,6 @@ pub fn wsl_job_unnamed(program: &str, wsl_unit: Option<&str>) -> bool {
     (name == "wsl" || name == "wsl.exe") && wsl_unit.is_none()
 }
 
-/// The unit's cgroup file read in the distribution (cgroup v2, systemd's system slice). A name ending in
-/// `.scope` or `.service` is taken as is, any other gets `.service`. ⚠️ A program `wsl.exe` starts from Windows
-/// lives OUTSIDE every unit (cgroup `/non-systemd`, measured 08/12/2026: QEMU 1.3 GB there, its service 2 MB):
-/// the caller runs it in a scope (`systemd-run --scope --unit=<name>`) and names `<name>.scope`.
-pub fn wsl_unit_cgroup_file(unit: &str) -> String {
-    let unit = if unit.ends_with(".scope") || unit.ends_with(".service") { unit.to_string() } else { format!("{unit}.service") };
-    format!("/sys/fs/cgroup/system.slice/{unit}/memory.current")
-}
-
-/// `memory.current` (bytes) to MB, rounded UP (the safe direction: more used = less « may still take » is
-/// wrong only if rounded down). Anything but one integer = `None` (the job is then counted whole).
-pub fn cgroup_bytes_to_mb(text: &str) -> Option<u64> {
-    let b: u64 = text.trim().parse().ok()?;
-    Some(b.div_ceil(1024 * 1024))
-}
-
 /// `head -v -n 1 <file>...` output to (file, MB): each file's block is `==> <file> <==` then its first line. A file
 /// that could not be read prints no block (its unit is then absent = counted whole); a value that is no integer is
 /// skipped the same way. Never positional: a missing file can never shift a value onto another unit.
@@ -1028,7 +1019,9 @@ mod wsl_unit_tests {
         assert!(learned_name_ok("pub3d-render.v2") && !learned_name_ok("a b") && !learned_name_ok("") && !learned_name_ok("../x"));
         assert!(!learned_name_ok(&"a".repeat(101)));
         // The floor without a machine file is sized on the RAM: an eighth, at most 3072, 3072 when unreadable.
-        assert_eq!(default_floor_mb(Some(2048)), 256, "a 2 GB machine keeps room for its jobs");
+        assert_eq!(default_floor_mb(Some(1958)), SMALLEST_FLOOR_MB, "a 2 GB machine keeps the room of a browser and a terminal");
+        assert_eq!(default_floor_mb(Some(1024)), 256, "a smaller one keeps room for its jobs");
+        assert_eq!(default_floor_mb(Some(3906)), 488);
         assert_eq!(default_floor_mb(Some(16384)), 2048);
         assert_eq!(default_floor_mb(Some(24576)), DEFAULT_FLOOR_MB, "24 GB: exactly the old floor");
         assert_eq!(default_floor_mb(Some(32768)), DEFAULT_FLOOR_MB, "never above the old floor");

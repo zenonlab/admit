@@ -115,7 +115,7 @@ fn held_mb(pids: &[u32]) -> u64 {
     pids.iter().filter_map(|&pid| process_private_mb(pid)).sum()
 }
 
-fn limits(job: HANDLE) -> Option<ExtendedLimit> {
+pub(super) fn limits(job: HANDLE) -> Option<ExtendedLimit> {
     let (mut x, mut ret) = (ExtendedLimit::default(), 0u32);
     // SAFETY: a local of the documented size.
     (unsafe { QueryInformationJobObject(job, EXTENDED_LIMIT_CLASS, (&mut x as *mut ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32, &mut ret) } != 0).then_some(x)
@@ -156,20 +156,25 @@ fn named_boxes(name: &str, access: u32) -> impl Iterator<Item = (bool, Owned)> +
 /// with 12.9 GB free took its asker's box to the cap in one allocation, faster than any warning, and the asker was
 /// refused memory. The entry comes before: a sentinel sharing the room again meanwhile reads it (`rebalance`).
 pub fn let_go(child: &Child, max_mb: u64) -> io::Result<()> {
+    widen(child.as_raw_handle() as HANDLE, max_mb);
+    super::resume_threads(child.id());
+    Ok(())
+}
+
+/// Gives the box `process` lives in `more_mb` of cap: what the door grants a job of its own, at its start or while it runs.
+pub(super) fn widen(process: HANDLE, more_mb: u64) {
     let name = std::env::var("ADMIT_APPS_BOX").unwrap_or_else(|_| APPS_BOX.to_string());
     // Query and set only. Refused = another account's box.
     for (_, bx) in named_boxes(&name, JOB_QUERY_SET) {
-        if !in_job(child.as_raw_handle() as HANDLE, bx.0) {
+        if !in_job(process, bx.0) {
             continue;
         }
         if let Some(mut x) = limits(bx.0).filter(|x| x.basic.flags & LIMIT_JOB_MEMORY != 0) {
-            x.job_memory = x.job_memory.saturating_add(max_mb.saturating_mul(MB) as usize);
+            x.job_memory = x.job_memory.saturating_add(more_mb.saturating_mul(MB) as usize);
             // SAFETY: a local of the documented size. Refused: the box keeps its cap, the kernel still warns.
             unsafe { SetInformationJobObject(bx.0, EXTENDED_LIMIT_CLASS, (&x as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) };
         }
     }
-    super::resume_threads(child.id());
-    Ok(())
 }
 
 /// The session a process runs in; None = no such process.

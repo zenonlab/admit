@@ -86,6 +86,9 @@ fn role() {
                 std::thread::sleep(rest);
             }
             println!("grew {} MB", held.len() * chunk);
+            if std::env::var_os("ADMIT_BOX_KEEP").is_some() {
+                let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+            }
             std::process::exit(0);
         }
         // Waits, starts a program that lives a while, prints its pid, ends with it.
@@ -122,6 +125,29 @@ fn role() {
             let child = job.wait().unwrap().success();
             println!("job {child} asker {got}");
             std::process::exit(i32::from(!(child && got)));
+        }
+        // As `door:`, the job raised while it runs: its ceiling is near what it holds, the box takes what it gains.
+        #[cfg(windows)]
+        Ok(r) if r.starts_with("raise:") => {
+            let n: Vec<u64> = r[6..].split(':').map(|v| v.parse().unwrap()).collect();
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            let req = admit::Request { name: "box test", max_mb: n[0], ..Default::default() };
+            let mut job = admit::run(&req, me(), |c| {
+                c.args(["--exact", "role", "--quiet", "--nocapture"]).env(ROLE, format!("grow:0:{}:{}", n[1], n[1]));
+                c.env("ADMIT_BOX_KEEP", "1").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+            })
+            .unwrap();
+            // Until it holds its memory: the kernel's own peak says so.
+            while job.hold().peak_mb().is_none_or(|p| p < n[1]) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let raised = job.hold().grow(None);
+            let mut mine: Vec<u8> = Vec::new();
+            let got = mine.try_reserve_exact((n[2] as usize) << 20).is_ok();
+            drop(job.child().stdin.take());
+            let _ = job.wait();
+            println!("raised {raised:?} asker {got}");
+            std::process::exit(0);
         }
         _ => {}
     }
@@ -417,6 +443,25 @@ fn a_job_of_the_door_never_takes_the_room_of_its_asker() {
         let _ = std::fs::remove_dir_all(&ledger);
         assert!(said.contains("job true asker true"), "sentinel listening {heard}: {said}");
     }
+}
+
+/// The same, for what a job gains WHILE it runs: a job of 160 MB raised to 240 leaves its asker the box's own 200 MB of
+/// room. The asker takes 260 MB beside the 130 of its job: 390, past the 200 + 160 the box had at the start,
+/// inside 200 + 240. No sentinel: nobody else shares the room again.
+#[cfg(windows)]
+#[test]
+fn a_job_raised_while_it_runs_never_takes_the_room_of_its_asker() {
+    let name = format!("Local\\admit-raise-test-{}", std::process::id());
+    let ledger = std::env::temp_dir().join(format!("admit-raise-{}", std::process::id()));
+    std::fs::create_dir_all(&ledger).unwrap();
+    std::fs::write(ledger.join("machine.conf"), "floor-mb 0\n").unwrap();
+    let bx = admit::AppsBox::open(&name, exactly(200)).unwrap();
+    let asker = role_cmd("raise:160:130:260").env("ADMIT_APPS_BOX", &name).env("ADMIT_LEDGER", &ledger).env("ADMIT_MACHINE_CONF", ledger.join("machine.conf")).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    bx.adopt(asker.id()).expect("boxed");
+    let out = asker.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let _ = std::fs::remove_dir_all(&ledger);
+    assert!(said.contains("raised Some(240) asker true"), "{said}");
 }
 
 /// The same attack on Linux, through systemd (DESIGN.md section 3): a slice capped by MemoryMax holds every

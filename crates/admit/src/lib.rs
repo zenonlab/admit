@@ -27,11 +27,14 @@ pub use admit_decide::{Held, Refusal, Settings};
 pub use admit_decide as decide;
 mod exe;
 mod held;
+mod hold;
 mod listing;
 mod report;
 mod signal;
 pub use exe::{build_of, hold_while, own_exe, programs_named, supervise};
 use held::held_from;
+pub use hold::Hold;
+use hold::lineage;
 pub use listing::{Running, running};
 use report::WaitReport;
 pub use report::{WAIT_REPORT_VAR, Waiting, granted_cores, waiting};
@@ -142,72 +145,8 @@ pub struct Job {
     hold: Hold,
 }
 
-/// What a job holds besides its child: its ledger entry and its kernel ceiling. Dropping it removes the entry
-/// and (Windows) closes the job, ending what is left of the tree. Kept apart from the `Child` so a caller can
-/// wait for the child on one thread and watch the hold on another (`Job::into_parts`).
-pub struct Hold {
-    entry: PathBuf,
-    ceiling: bool,
-    max_mb: u64,
-    cores: Option<u32>,
-    pid: u32,
-    kernel: os::Kernel,
-}
-
-impl Hold {
-    /// `true` when the kernel enforces the ceiling (Windows, Linux with systemd); `false` on macOS or a Linux
-    /// without systemd: the addition still held at start.
-    pub fn ceiling_enforced(&self) -> bool {
-        self.ceiling
-    }
-    /// The ceiling asked (MB).
-    pub fn max_mb(&self) -> u64 {
-        self.max_mb
-    }
-    /// The cores given (what `ADMIT_CORES` said to the job); `None` when the request declared none.
-    pub fn cores(&self) -> Option<u32> {
-        self.cores
-    }
-    /// The most the job ever held at once (MB), as the kernel counts it: Windows any time (even after the
-    /// exit), Linux while the job runs; `None` where unknown. A caller compares it with `max_mb` to learn the
-    /// job came near its ceiling (and give it more next time).
-    pub fn peak_mb(&self) -> Option<u64> {
-        self.kernel.peak_mb(self.pid)
-    }
-    /// Did the job hit its ceiling (a commit refused, or the kernel reclaiming / killing at the limit)?
-    /// Windows any time (even after the exit), Linux while the job runs, `None` where unknown. A caller that
-    /// sees `Some(true)` on a failed job knows WHY it failed and gives it more the next time.
-    pub fn hit_ceiling(&self) -> Option<bool> {
-        self.kernel.hit(self.pid, self.max_mb)
-    }
-    /// `Some(who)`: a more important job waits for the room this one holds (only for a job started with
-    /// `yields`). The caller stops the job, drops this hold, then starts it again with `wait`: the door lets it
-    /// back once the more important job no longer needs the room. A request whose asker died is void.
-    /// Turns down the ask read by `asked_to_yield` (a lease whose release failed: its memory is still held, so it
-    /// stays registered). The asker never asks the same job twice; another request may.
-    pub fn decline_ask(&self) {
-        let _ = fs::remove_file(yield_mark(&self.entry));
-    }
-
-    pub fn asked_to_yield(&self) -> Option<String> {
-        let text = fs::read_to_string(yield_mark(&self.entry)).ok()?;
-        let (asker, who) = text.trim_end().split_once(' ')?;
-        let (pid, start) = admit_decide::parse_ledger_name(asker)?;
-        // The asker waits with a claim it holds the life lock of: that lock decides first, never a guessed pid.
-        admit_decide::entry_alive(asker_holds_claim(self.entry.parent()?, asker), || os::alive(pid, start)).then(|| who.to_string())
-    }
-}
-
-impl Drop for Hold {
-    fn drop(&mut self) {
-        // The job's life lock (if the job still runs: Windows refuses the delete) is the kernel's: a later reader
-        // removes the entry once the job is gone.
-        remove_entry(&self.entry);
-    }
-}
-
 /// The files beside a ledger entry (`<entry>.<mark>`): each dies WITH its entry, whoever removes it.
-const MARKS: [&str; 4] = ["yield", "wsl", "lease", "needs"];
+const MARKS: [&str; 5] = ["yield", "wsl", "lease", "needs", "grown"];
 
 /// Removes an entry and every mark beside it. 🛑 The ONE way an entry goes (its Hold's end, a dead process): a
 /// mark left behind outlives its job (2026-12-17: a `.lease` stayed after its entry was removed).
@@ -235,6 +174,12 @@ fn lease_mark(entry: &Path) -> PathBuf {
 /// that predates it skips the file (its name is no ledger name).
 fn needs_mark(entry: &Path) -> PathBuf {
     entry.with_extension("needs")
+}
+
+/// `<entry>.grown`: the ceiling (MB) a job was given while it ran (`Hold::grow`), more than its line says. Read in ONE
+/// place (`live_entries`), so every reader counts the same ceiling. A reader that predates it counts the line: too little.
+fn grown_mark(entry: &Path) -> PathBuf {
+    entry.with_extension("grown")
 }
 
 /// The file through which a waiting job asks a running one to give way: `<entry>.yield`, holding the asker's
@@ -349,7 +294,7 @@ pub fn settings_path() -> PathBuf {
 }
 
 /// The machine file read; absent = the defaults, the floor sized on this machine's RAM
-/// (`admit_decide::default_floor_mb`: an eighth, at most 3 GB), no reserve.
+/// (`admit_decide::default_floor_mb`: an eighth, 384 MB to 3 GB), no reserve.
 pub fn settings() -> Result<Settings, Error> {
     let p = settings_path();
     match fs::read_to_string(&p) {
@@ -616,8 +561,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     // The « outside only » mark of the claim written (`None` = no claim written yet).
     let mut claim_outside: Option<bool> = None;
     // This process and its ancestors: never counted, waited for or asked to yield (their ceiling holds this request).
-    let mut lineage = admit_decide::ancestors(std::process::id(), &os::parents(), &os::start_time);
-    lineage.push(std::process::id());
+    let lineage = lineage();
     loop {
         let lock = os::MachineLock::take(&dir).map_err(|e| Error::Os(format!("machine lock: {e}")))?;
         if let Some(bad) = req.cores_vars.iter().find(|v| v.is_empty() || v.contains(['=', '\0'])) {
@@ -727,7 +671,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     granted_cores(granted, asked);
                 }
                 let pid = child.id();
-                return Ok(Job { child, hold: Hold { entry, ceiling, max_mb: req.max_mb, cores: given, pid, kernel } });
+                return Ok(Job { child, hold: Hold::new(entry, ceiling, req.max_mb, given, pid, key, kernel) });
             }
             Err(refusal) => {
                 let waitable: Vec<u32> = entries.iter().map(|(_, pid, _)| *pid).collect();
@@ -925,7 +869,10 @@ fn live_entries(dir: &Path) -> Vec<(PathBuf, u32, admit_decide::Entry)> {
             continue;
         }
         let Some((pid, start)) = admit_decide::parse_ledger_name(file) else { continue };
-        let entry = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_ledger_line(&t));
+        let mut entry = fs::read_to_string(&path).ok().and_then(|t| admit_decide::parse_ledger_line(&t));
+        if let Some(e) = &mut entry {
+            e.max_mb = admit_decide::grow::grown(e.max_mb, fs::read_to_string(grown_mark(&path)).ok().as_deref());
+        }
         match entry {
             Some(entry) if admit_decide::entry_alive(os::entry_held(&path), || os::alive(pid, start)) => out.push((path, pid, entry)),
             _ => remove_entry(&path),
@@ -951,7 +898,7 @@ mod mark_tests {
         let d = folder("die");
         let entry = d.join("4000000000-1");
         fs::write(&entry, "x").unwrap();
-        for m in [yield_mark(&entry), wsl_mark(&entry), lease_mark(&entry), needs_mark(&entry)] {
+        for m in [yield_mark(&entry), wsl_mark(&entry), lease_mark(&entry), needs_mark(&entry), grown_mark(&entry)] {
             fs::write(m, "x").unwrap();
         }
         remove_entry(&entry);

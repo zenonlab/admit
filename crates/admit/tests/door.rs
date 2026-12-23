@@ -88,6 +88,32 @@ fn eater() {
             .expect("a request counted its own parent door job, whose ceiling already holds it");
             assert!(j.wait().unwrap().success());
         }
+        // Lockstep with its owner: each byte read is one act, each act is answered by one byte. `s` = 16 MB more, kept;
+        // `o` = 48 MB more asked and given back, whether the kernel refused them or not.
+        Ok("steps") => {
+            let mut kept: Vec<Vec<u8>> = Vec::new();
+            let mut act = [0u8; 1];
+            while std::io::stdin().read_exact(&mut act).is_ok() {
+                let mb = if act[0] == b's' { 16 } else { 48 };
+                let mut v: Vec<u8> = Vec::new();
+                let got = v.try_reserve_exact(mb << 20).is_ok();
+                if act[0] == b's' {
+                    if !got {
+                        std::process::exit(3);
+                    }
+                    v.resize(mb << 20, 1);
+                    kept.push(v);
+                }
+                // 🛑 The stream itself: the harness captures print! and eprintln!.
+                std::io::Write::write_all(&mut std::io::stderr(), b".").unwrap();
+            }
+            assert!(kept.iter().all(|v| v[v.len() / 2] == 1));
+        }
+        // Asks the door for that much and waits for it (ended by its test: its claim goes with it).
+        Ok(r) if r.starts_with("ask:") => {
+            let me = std::env::current_exe().unwrap();
+            let _ = admit::run(&req("asker", r[4..].parse().unwrap(), true), &me, child("eat:1"));
+        }
         Ok("hold") => {
             let mut s = String::new();
             let _ = std::io::stdin().read_to_string(&mut s);
@@ -557,5 +583,73 @@ fn door() {
     let h = admit::holders(&s).into_iter().find(|h| h.name.starts_with("disk image (lease")).expect("the lease is not counted");
     assert_eq!((h.max_mb, h.used_mb), (900, Some(900)), "a lease counts its memory as held, whole");
     drop(lease);
+
+    case(14);
+    grows(&me, &base.join("ledger"));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 14. A RUNNING job near its ceiling is given the room nobody holds, instead of being stopped there and started again
+///     (DESIGN.md section 12); never the room a waiting request that matters as much was promised.
+fn grows(me: &std::path::Path, ledger: &std::path::Path) {
+    let mut job = admit::run(&req("grows", 128, false), me, |c| {
+        child("steps")(c);
+        c.stdin(Stdio::piped()).stderr(Stdio::piped());
+    })
+    .expect("admitted");
+    let mut to = job.child().stdin.take().unwrap();
+    let mut from = job.child().stderr.take().unwrap();
+    let mut act = |what: &[u8]| {
+        for b in what {
+            std::io::Write::write_all(&mut to, &[*b]).unwrap();
+            from.read_exact(&mut [0u8; 1]).expect("the job died at its ceiling");
+        }
+    };
+    let held = |max: u64| {
+        let all = admit::holders(&admit::settings().unwrap());
+        assert!(all.iter().any(|h| h.name.starts_with("grows") && h.max_mb == max), "the door does not count {max} MB: {all:?}");
+    };
+    act(b"sss");
+    assert_eq!(job.hold().grow(None), None, "far from its ceiling, nothing to give");
+    act(b"ssss");
+    let measured = job.ceiling_enforced();
+    if cfg!(windows) {
+        // A refusal by the kernel under the ceiling that goes away stays known: its peak is under the next one.
+        act(b"o");
+        assert_eq!(job.hold().hit_ceiling(), Some(true));
+    }
+    let got = job.hold().grow(None);
+    if measured {
+        assert_eq!(got, Some(192), "a job near its ceiling, memory free, was given nothing");
+        assert_eq!(job.hold().max_mb(), 192);
+        held(192);
+    }
+    if cfg!(windows) {
+        assert_eq!(job.hold().hit_ceiling(), Some(true), "a refusal forgotten with the ceiling it hit");
+    }
+    act(b"sss"); // 160 MB held: more than it was started with.
+    // A request of the SAME priority waits for a neighbour's room (1 GB, almost unused): what is left is promised to it.
+    let mut neighbour = admit::run(&req("neighbour", 1_000, false), me, |c| {
+        child("hold")(c);
+        c.stdin(Stdio::piped());
+    })
+    .expect("admitted");
+    let mut asker = Command::new(me);
+    child(&format!("ask:{}", admit::memory_left_mb().unwrap() - 500))(&mut asker);
+    let mut asker = asker.spawn().unwrap();
+    let claimed = || std::fs::read_dir(ledger).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "want"));
+    loop {
+        let wake = admit::LedgerWake::new();
+        if claimed() {
+            break;
+        }
+        wake.wait(&[asker.id()], std::time::Duration::from_secs(1));
+    }
+    assert_eq!(job.hold().grow(None), None, "it took the room a waiting request was promised");
+    let _ = (asker.kill(), asker.wait());
+    drop(neighbour.child().stdin.take());
+    let _ = neighbour.wait();
+    drop(act);
+    drop(to);
+    assert!(job.wait().unwrap().success());
 }

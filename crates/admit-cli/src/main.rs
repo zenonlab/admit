@@ -277,6 +277,7 @@ fn run(a: &Args) -> ExitCode {
                     if a.learn {
                         look(&hold, &mut peak, &mut hit);
                     }
+                    let max_mb = hold.max_mb();
                     drop(hold);
                     let _ = waiter.join();
                     if a.learn {
@@ -310,6 +311,10 @@ fn run(a: &Args) -> ExitCode {
                 Ok(None) | Err(mpsc::RecvTimeoutError::Timeout) => {
                     if a.learn {
                         look(&hold, &mut peak, &mut hit);
+                        // Its size was measured, never declared: near its ceiling it takes the room nobody holds.
+                        if let Some(mb) = hold.grow(cap) {
+                            eprintln!("admit: {}: ceiling raised to {mb} MB while it runs (free memory)", a.name);
+                        }
                     }
                 }
             }

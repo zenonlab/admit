@@ -104,6 +104,7 @@ being started is listed, never missed.
 - `--max` is then only a cap. The name is the key: letters, digits, `._-`, required, never guessed.
 - Not for a WSL job (its memory lives in its scope, out of the measured peak): refused, give `--max`.
   macOS measures no peak: a learned job keeps its first size there.
+- while it runs, near its ceiling, it is given the room nobody holds (`Hold::grow`), up to `--max` when given.
 
 ## Boxes and the sentinel: no freeze, whatever runs
 The door counts the jobs started through it; a program started by hand (a browser, a game, a tool nobody has
@@ -156,7 +157,8 @@ other requests count it as none (a long-lived server must not stop every build; 
 
 ## The machine file
 `%ProgramData%\admit\machine.conf` (Windows), `/etc/admit.conf` (Unix), or the file `ADMIT_MACHINE_CONF`
-names. Absent: a floor of an eighth of the machine's RAM, at most 3072 MB, and no reserve.
+names. Absent: a floor of an eighth of the machine's RAM, at least 384 MB (a quarter of the RAM under 1.5 GB), at most
+3072 MB, and no reserve.
 
     floor-mb 4096                 # kept for the human's own programs
     learn-first-mb 1024           # the first ceiling of a learned job (admit run --learn)

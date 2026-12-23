@@ -251,16 +251,24 @@ pub fn job_used_mb(pid: u32, _key: Option<&str>) -> Option<u64> {
     scope_mb(pid, "memory.current")
 }
 
+/// What presses on its ceiling (`admit_decide::grow::pressing_mb`).
+pub fn job_pressing_mb(pid: u32, _key: &str) -> Option<u64> {
+    admit_decide::grow::pressing_mb(&scope_text(pid, "memory.current")?, &scope_text(pid, "memory.stat")?)
+}
+
 /// A byte count from `pid`'s admit scope (cgroup v2 file `file`), in MB.
 fn scope_mb(pid: u32, file: &str) -> Option<u64> {
+    Some(scope_text(pid, file)?.trim().parse::<u64>().ok()? / (1024 * 1024))
+}
+
+fn scope_text(pid: u32, file: &str) -> Option<String> {
     let cg = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?.trim().to_string();
     // Only OUR scope: right after start the child may still sit in its parent's cgroup, whose use is not its.
     if !path.rsplit('/').next()?.starts_with("admit-") {
         return None;
     }
-    let b: u64 = fs::read_to_string(format!("/sys/fs/cgroup{path}/{file}")).ok()?.trim().parse().ok()?;
-    Some(b / (1024 * 1024))
+    fs::read_to_string(format!("/sys/fs/cgroup{path}/{file}")).ok()
 }
 
 /// The machine lock: flock on `<ledger>/.lock` (released by the kernel when the holder dies).
@@ -376,6 +384,20 @@ impl Kernel {
         let ev = fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.events")).ok()?;
         let count = |k: &str| ev.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')?.trim().parse::<u64>().ok());
         Some(count("max")? > 0 || count("oom_kill").unwrap_or(0) > 0)
+    }
+
+    /// Raises the scope's `MemoryMax` through the manager that made it (never the cgroup file behind its back: systemd
+    /// would write its own value again), then READS it: the kernel's value is the answer, `None` = unreadable.
+    pub fn raise(&self, pid: u32, key: &str, _unit: Option<(&str, &str)>, _from_mb: u64, to_mb: u64) -> Option<bool> {
+        let mut c = Command::new("systemctl");
+        // SAFETY: a plain value.
+        if unsafe { geteuid() } != 0 {
+            c.arg("--user");
+        }
+        c.args(["set-property", "--runtime"]).arg(format!("{key}.scope")).arg(format!("MemoryMax={to_mb}M"));
+        let quiet = std::process::Stdio::null;
+        let _ = c.stdin(quiet()).stdout(quiet()).stderr(quiet()).status();
+        scope_mb(pid, "memory.max").map(|m| m == to_mb)
     }
 }
 

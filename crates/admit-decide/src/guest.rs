@@ -26,6 +26,44 @@ pub fn left_inside(left_mb: u64, host_mb: Option<u64>, guest: Option<(u64, u64)>
     left_mb.saturating_add(held_free.min(asks_mb).min(floor_mb / 2))
 }
 
+/// The name systemd knows a declared unit by (`wsl_unit_cgroup_file` says why).
+pub fn unit_name(unit: &str) -> String {
+    if unit.ends_with(".scope") || unit.ends_with(".service") { unit.to_string() } else { format!("{unit}.service") }
+}
+
+/// The unit's cgroup file read in the distribution (cgroup v2, systemd's system slice). A name ending in
+/// `.scope` or `.service` is taken as is, any other gets `.service`. ⚠️ A program `wsl.exe` starts from Windows
+/// lives OUTSIDE every unit (cgroup `/non-systemd`, measured 08/12/2026: QEMU 1.3 GB there, its service 2 MB):
+/// the caller runs it in a scope (`systemd-run --scope --unit=<name>`) and names `<name>.scope`.
+pub fn wsl_unit_cgroup_file(unit: &str) -> String {
+    format!("/sys/fs/cgroup/system.slice/{}/memory.current", unit_name(unit))
+}
+
+/// `memory.current` (bytes) to MB, rounded UP (the safe direction: more used = less « may still take » is
+/// wrong only if rounded down). Anything but one integer = `None` (the job is then counted whole).
+pub fn cgroup_bytes_to_mb(text: &str) -> Option<u64> {
+    let b: u64 = text.trim().parse().ok()?;
+    Some(b.div_ceil(1024 * 1024))
+}
+
+/// The unit's own limit, `max` when it has none.
+pub fn wsl_unit_max_file(unit: &str) -> String {
+    wsl_unit_cgroup_file(unit).replace("/memory.current", "/memory.max")
+}
+
+/// (used, limit) MB of `unit`, from `head -v -n 1` on its two files. A unit WITHOUT a limit = `None`: its owner gave it
+/// none, and one is never set on it from here.
+pub fn unit_under_limit(unit: &str, text: &str) -> Option<(u64, u64)> {
+    let blocks = crate::parse_head_blocks(text);
+    let of = |file: String| blocks.iter().find(|(f, _)| *f == file).map(|(_, mb)| *mb);
+    Some((of(wsl_unit_cgroup_file(unit))?, of(wsl_unit_max_file(unit))?))
+}
+
+/// Is `unit` held to exactly `to_mb`, as the kernel answers? `None` = unreadable, or no limit at all.
+pub fn unit_limited_to(unit: &str, text: &str, to_mb: u64) -> Option<bool> {
+    unit_under_limit(unit, text).map(|(_, max)| max == to_mb)
+}
+
 /// The reads one decision makes: ONE per distribution, whatever the number of jobs, each listing its units once
 /// (first-seen order). 🛑 NEVER one read per job: each read is a `wsl.exe` start (~0.2 s) under the MACHINE lock,
 /// so N jobs would hold every door N times longer (the cost must grow with the distributions, never the jobs).
@@ -44,6 +82,17 @@ pub fn wsl_reads<'a>(units: &[(&'a str, &'a str)]) -> Vec<(&'a str, Vec<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unit_is_raised_only_when_it_already_has_a_limit() {
+        let answer = |max: &str| format!("==> /sys/fs/cgroup/system.slice/b.scope/memory.current <==\n3145728\n\n==> /sys/fs/cgroup/system.slice/b.scope/memory.max <==\n{max}\n");
+        assert_eq!(unit_under_limit("b.scope", &answer("8388608")), Some((3, 8)));
+        assert_eq!(unit_under_limit("b.scope", &answer("max")), None);
+        assert_eq!(unit_under_limit("other", &answer("8388608")), None);
+        assert_eq!((unit_limited_to("b.scope", &answer("8388608"), 8), unit_limited_to("b.scope", &answer("8388608"), 9)), (Some(true), Some(false)));
+        assert_eq!(unit_limited_to("b.scope", &answer("max"), 8), None);
+        assert_eq!((unit_name("b.scope"), unit_name("c.service"), unit_name("d")), ("b.scope".into(), "c.service".into(), "d.service".into()));
+    }
 
     #[test]
     fn the_guests_memory_is_read_by_name_and_any_other_shape_gives_none() {

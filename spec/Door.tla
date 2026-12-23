@@ -1,6 +1,6 @@
 -------------------------------- MODULE Door --------------------------------
-\* counter-examples: DoorOld DoorEqualRank DoorOwnBan DoorHoldForever
-\* also-green: DoorCap1 DoorLimit
+\* counter-examples: DoorOld DoorEqualRank DoorOwnBan DoorHoldForever DoorGrowBlind=WithinCap
+\* also-green: DoorCap1 DoorLimit DoorGrow
 \* anchored-by: crates/admit-decide/src/lib.rs a_waiting_request_gets_a_plan_whenever_one_exists
 \* covers: crates/admit/src/ crates/admit-decide/src/
 \* seconds: 600
@@ -46,17 +46,23 @@
 (* within hold-limit-s; no worker is ever spared by name).              *)
 (* DoorHoldForever.cfg (no Reclaim, no Limit) MUST fail: an endless worker *)
 (* that never yields keeps a request waiting forever.                     *)
+(*                                                                         *)
+(* Growth (23/12/2026, `Hold::grow`): a held worker may take a SECOND unit *)
+(* while it runs ("room": one is free and no waiting request matters as   *)
+(* much). DoorGrow.cfg: still within the machine, every run still ends.   *)
+(* DoorGrowBlind.cfg ("blind": free or not) MUST pass the capacity.       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Jobs, Cap, OwnLastResort, Strict, Limit, Reclaim
+CONSTANTS Jobs, Cap, OwnLastResort, Strict, Limit, Reclaim, Growth
 
-VARIABLES st, rank, yields, lease, needs, after, endless
+\* big: the held workers that grew (two units each).
+VARIABLES st, rank, yields, lease, needs, after, endless, big
 
-vars == <<st, rank, yields, lease, needs, after, endless>>
+vars == <<st, rank, yields, lease, needs, after, endless, big>>
 
 Held == {j \in Jobs : st[j] = "held"}
-Free == Cap - Cardinality(Held)
+Free == Cap - Cardinality(Held) - Cardinality(big)
 
 \* A job a held worker still needs is never stopped (admit `.needs` mark).
 Needed(c) == \E h \in Held : ~lease[h] /\ c \in needs[h]
@@ -111,6 +117,7 @@ Init ==
         /\ endless = [j \in Jobs |-> cf[j].endless]
         \* Nobody ends only after an endless worker.
         /\ \A j \in Jobs : \A k \in cf[j].after : ~cf[k].endless
+        /\ big    = {}
         /\ st     = [j \in Jobs |-> IF cf[j].lease THEN "held" ELSE "wait"]
 
 \* Admitted when room is free and no waiting request outranks it.
@@ -119,7 +126,7 @@ Admit(j) ==
     /\ Free >= 1
     /\ \A k \in Jobs : st[k] = "wait" => rank[k] <= rank[j]
     /\ st' = [st EXCEPT ![j] = "held"]
-    /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
+    /\ UNCHANGED <<rank, yields, lease, needs, after, endless, big>>
 
 \* A worker ends once every job it ends after is over.
 Finish(j) ==
@@ -128,6 +135,7 @@ Finish(j) ==
     /\ ~endless[j]
     /\ \A k \in after[j] : st[k] \in {"done", "gone"}
     /\ st' = [st EXCEPT ![j] = "done"]
+    /\ big' = big \ {j}
     /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
 
 \* A waiting request without room stops one holder of its plan: a lease is
@@ -137,7 +145,8 @@ Yield(w) ==
     /\ st[w] = "wait"
     /\ Free < 1
     /\ \E c \in Plan(w) :
-         st' = [st EXCEPT ![c] = IF lease[c] \/ ~yields[c] THEN "gone" ELSE "wait"]
+         /\ st' = [st EXCEPT ![c] = IF lease[c] \/ ~yields[c] THEN "gone" ELSE "wait"]
+         /\ big' = big \ {c}
     /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
 
 \* The Trinity (wait-limit-s): a request still waiting past its limit gives up and
@@ -146,7 +155,17 @@ GiveUp(w) ==
     /\ Limit
     /\ st[w] = "wait"
     /\ st' = [st EXCEPT ![w] = "gone"]
-    /\ UNCHANGED <<rank, yields, lease, needs, after, endless>>
+    /\ UNCHANGED <<rank, yields, lease, needs, after, endless, big>>
+
+\* A running worker near its ceiling takes one more unit (`Hold::grow`).
+Grow(j) ==
+    /\ Growth # "no"
+    /\ st[j] = "held"
+    /\ ~lease[j]
+    /\ j \notin big
+    /\ Growth = "room" => Free >= 1 /\ \A k \in Jobs : st[k] = "wait" => rank[k] < rank[j]
+    /\ big' = big \cup {j}
+    /\ UNCHANGED <<st, rank, yields, lease, needs, after, endless>>
 
 \* Over: no request left waiting, no finite worker left running (leases and
 \* endless workers may stay held: nobody waits for their room).
@@ -154,7 +173,7 @@ Over == \A j \in Jobs : st[j] # "wait" /\ (~lease[j] /\ ~endless[j] => st[j] \in
 
 Rest == Over /\ UNCHANGED vars
 
-Next == \/ \E j \in Jobs : Admit(j) \/ Finish(j) \/ Yield(j) \/ GiveUp(j)
+Next == \/ \E j \in Jobs : Admit(j) \/ Finish(j) \/ Yield(j) \/ GiveUp(j) \/ Grow(j)
         \/ Rest
 
 \* The limit is a clock: a request waiting again and again reaches it (strong
@@ -165,5 +184,5 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next) /\ \A j \in Jobs : SF_vars(GiveUp
 Termination == <>Over
 
 \* Safety: never more held than the machine has.
-WithinCap == Cardinality(Held) <= Cap
+WithinCap == Cardinality(Held) + Cardinality(big) <= Cap
 =============================================================================
