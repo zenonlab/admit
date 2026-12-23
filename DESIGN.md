@@ -70,6 +70,13 @@ admit stays a library compiled into programs. A freeze cannot be prevented witho
 so ONE sentinel per machine:
 - started by the OS service manager (Windows service, systemd unit, launchd), restarted when it dies; a session
   start that does not find it says so;
+- never older than its file, never replaced beside a job (2026-12-17: a stale one ran for days and removed live
+  entries; 2026-12-23: one restarted by hand beside a build took every program down): the process the service
+  manager starts only KEEPS the one that holds the boxes (`supervise`). It starts it again when it dies (five quick
+  deaths in a row: it gives up, the service manager says so and tries later), and when its file is replaced, proves
+  the new one (`--plan`) and starts it at the first moment no job runs through the door. An install is a file copied,
+  nothing to stop. The holder ends with its keeper, so there are never two. Declared: the keeper itself is replaced
+  at the next session, and nothing here kills anything but its own child;
 - its own memory reserved at start, high priority: it never starves at the moment it is needed;
 - adopts every process already running when it starts, then every new one (a few milliseconds before a process
   is boxed: declared hole, measured by a test);

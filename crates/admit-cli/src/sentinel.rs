@@ -51,19 +51,47 @@ pub fn describe(p: &Plan) -> String {
     )
 }
 
-/// `Some(true)` = `--plan` (print, change nothing), `Some(false)` = hold the boxes, `None` = not understood.
-fn dry_run(args: &[String]) -> Option<bool> {
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// Keeps the one that holds the boxes: started again when it dies, replaced by its new file.
+    Supervise,
+    /// Print, change nothing.
+    Plan,
+    /// Hold the boxes, for the supervisor of that pid.
+    Hold(u32),
+}
+
+fn mode(args: &[String]) -> Option<Mode> {
     match args {
-        [] => Some(false),
-        [a] if a == "--plan" => Some(true),
+        [] => Some(Mode::Supervise),
+        [a] if a == "--plan" => Some(Mode::Plan),
+        [a, pid] if a == "--held-by" => pid.parse().ok().map(Mode::Hold),
         _ => None,
     }
 }
 
 pub fn main(args: &[String]) -> ExitCode {
-    let Some(dry) = dry_run(args) else {
-        eprintln!("usage: admit sentinel [--plan]");
-        return ExitCode::from(2);
+    let held_by = match mode(args) {
+        None => {
+            eprintln!("usage: admit sentinel [--plan]");
+            return ExitCode::from(2);
+        }
+        Some(Mode::Supervise) => {
+            // The words that led here (`admit sentinel`: one; `admit-sentinel`: none) start it again.
+            let words: Vec<String> = std::env::args().skip(1).collect();
+            return match admit::own_exe() {
+                Ok(exe) => ExitCode::from(admit::supervise(&exe, &words, "--plan")),
+                Err(e) => {
+                    eprintln!("admit sentinel: its own file: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        Some(Mode::Plan) => None,
+        Some(Mode::Hold(parent)) => {
+            admit::hold_while(parent);
+            Some(parent)
+        }
     };
     let p = match decide() {
         Ok(p) => p,
@@ -73,10 +101,10 @@ pub fn main(args: &[String]) -> ExitCode {
         }
     };
     println!("{}", describe(&p));
-    if dry {
-        return ExitCode::SUCCESS;
+    match held_by {
+        None => ExitCode::SUCCESS,
+        Some(parent) => hold(&p, parent),
     }
-    hold(&p)
 }
 
 /// Under pressure: the fewest yielding jobs that matter less than what the human uses give back the floor.
@@ -90,7 +118,7 @@ fn relieve(p: &Plan) {
 }
 
 #[cfg(windows)]
-fn hold(p: &Plan) -> ExitCode {
+fn hold(p: &Plan, supervisor: u32) -> ExitCode {
     let bx = match admit::AppsBox::open("Local\\admit-apps", p.apps) {
         Ok(b) => std::sync::Arc::new(b),
         Err(e) => {
@@ -106,7 +134,7 @@ fn hold(p: &Plan) -> ExitCode {
         }
     });
     let shell = admit::shell_pid();
-    let mut keep = vec![std::process::id()];
+    let mut keep = vec![std::process::id(), supervisor];
     keep.extend(shell);
     if let Some(s) = shell {
         if let Err(e) = bx.watch(s) {
@@ -169,7 +197,7 @@ fn replan(bx: &admit::AppsBox) {
 }
 
 #[cfg(target_os = "linux")]
-fn hold(p: &Plan) -> ExitCode {
+fn hold(p: &Plan, _supervisor: u32) -> ExitCode {
     let user = vec![format!("MemoryMax={}M", p.apps.mb() + p.shell_mb), "ManagedOOMMemoryPressure=kill".to_string()];
     let system = vec![format!("MemoryLow={}M", p.reserve_mb)];
     if std::path::Path::new("/run/systemd/system").is_dir() {
@@ -202,21 +230,23 @@ fn hold(p: &Plan) -> ExitCode {
 }
 
 #[cfg(target_os = "macos")]
-fn hold(_: &Plan) -> ExitCode {
+fn hold(_: &Plan, _: u32) -> ExitCode {
     ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod sentinel_tests {
-    use super::dry_run;
+    use super::{Mode, mode};
 
     /// `--plan` is the safe first thing to run on any machine: read as "hold" it would box the session for real.
     #[test]
     fn plan_only_prints_and_anything_else_is_refused() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(dry_run(&a(&[])), Some(false));
-        assert_eq!(dry_run(&a(&["--plan"])), Some(true));
-        assert_eq!(dry_run(&a(&["--plans"])), None);
-        assert_eq!(dry_run(&a(&["--plan", "x"])), None);
+        assert_eq!(mode(&a(&[])), Some(Mode::Supervise));
+        assert_eq!(mode(&a(&["--plan"])), Some(Mode::Plan));
+        assert_eq!(mode(&a(&["--held-by", "42"])), Some(Mode::Hold(42)));
+        for bad in [&["--plans"][..], &["--plan", "x"], &["--held-by"], &["--held-by", "x"]] {
+            assert_eq!(mode(&a(bad)), None, "{bad:?}");
+        }
     }
 }

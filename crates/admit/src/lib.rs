@@ -29,7 +29,7 @@ pub use admit_decide as decide;
 mod exe;
 mod held;
 mod listing;
-pub use exe::own_exe;
+pub use exe::{hold_while, own_exe, supervise};
 use held::held_from;
 pub use listing::{Running, running};
 
