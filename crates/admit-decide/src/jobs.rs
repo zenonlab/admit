@@ -7,6 +7,21 @@ pub fn listed_as_work(priority: u8, below: u8, lease: bool) -> bool {
     priority < below && !lease
 }
 
+/// The processor time a ledger entry is judged idle on (ms). A LEASE never works: always 0, so its window ends whoever
+/// holds it. 🛑 NEVER its keeper's time: another account's job object cannot be read, and unreadable = never idle.
+/// 2026-12-23: a service of the machine held a lease of 6 GB, no ordinary program could ever ask for it.
+pub fn time_worked(read: Option<u64>, lease: bool) -> Option<u64> {
+    if lease { Some(0) } else { read }
+}
+
+/// Whether stopping a ledger entry loses nothing, so that a waiting request may ask it: measured idle over its window,
+/// or a LEASE while no job works (`working`). A lease is memory put down, no work: watching it teaches nothing, and
+/// with no job left to end nothing else can make the room. While a job works the lease keeps its window: that job may
+/// end first, and a warm build directory is kept. 2026-12-23: every request waited 60 s before 6 GB nobody used.
+pub fn nothing_lost(step: Option<crate::IdleStep>, lease: bool, working: bool) -> bool {
+    step.is_some_and(|s| s.idle) || (lease && !working)
+}
+
 /// The code a job's end gives the caller, and what to say when a signal ended it (`name`, never silent). A shell's own
 /// rule: 128 + the signal. 🛑 NEVER 1 for a signal: 2026-12-22, QEMU died of a segmentation fault on a GitHub runner,
 /// admit answered 1 without a word, and the journal held nothing to read. No code and no signal = 1.
@@ -87,6 +102,18 @@ mod tests {
         assert!(older_build(Some(1), 2));
         assert!(!older_build(Some(2), 2) && !older_build(Some(3), 2));
         assert!(older_build(None, 0));
+    }
+
+    #[test]
+    fn a_lease_is_judged_idle_whoever_holds_it_and_at_once_when_nothing_works() {
+        assert_eq!(time_worked(None, true), Some(0), "another account's lease can be judged");
+        assert_eq!(time_worked(Some(900), true), Some(0), "its keeper's own time is no work");
+        assert_eq!((time_worked(None, false), time_worked(Some(900), false)), (None, Some(900)), "a job is what the kernel says");
+        let step = |idle| Some(crate::IdleStep { idle, first: (0, 0), look_in_ms: None });
+        assert!(nothing_lost(step(false), true, false), "no job left to end: the lease is asked now");
+        assert!(!nothing_lost(step(false), true, true), "a job may end first: the lease keeps its window");
+        assert!(nothing_lost(step(true), true, true) && nothing_lost(step(true), false, true), "its window over");
+        assert!(!nothing_lost(step(false), false, false) && !nothing_lost(None, false, false), "a job is never asked on a guess");
     }
 
     #[test]

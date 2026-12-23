@@ -13,7 +13,7 @@ pub mod grow;
 pub mod guest;
 mod jobs;
 pub use guest::{cgroup_bytes_to_mb, wsl_reads, wsl_unit_cgroup_file};
-pub use jobs::{BUILD_MARK, build_of, ended, listed_as_work, older_build, service_of, signal_target};
+pub use jobs::{BUILD_MARK, build_of, ended, listed_as_work, nothing_lost, older_build, service_of, signal_target, time_worked};
 pub mod plan;
 pub mod room;
 

@@ -277,8 +277,19 @@ fn an_older_admit_left_running_is_named_by_status() {
 /// request asks the lease; its release (here: exit 3) fails; the lease says so and STAYS held, the asker waits on.
 #[test]
 fn a_lease_whose_release_fails_stays_held() {
+    a_lease_is_asked_by("2");
+}
+
+/// A request that matters no more than the lease asks it at once when no job works: 2026-12-23, it waited for an idle
+/// window first (60 s, here the default), and for ever when the lease was another account's.
+#[test]
+fn a_lease_is_asked_at_once_when_nothing_works() {
+    a_lease_is_asked_by("0");
+}
+
+fn a_lease_is_asked_by(priority: &str) {
     let Some(left) = admit::memory_left_mb() else { return };
-    let base = std::env::temp_dir().join(format!("admit-lease-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("admit-lease-{priority}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join("machine.conf"), "floor-mb 0\nwait-report-s 0\n").unwrap();
@@ -305,9 +316,9 @@ fn a_lease_whose_release_fails_stays_held() {
     assert!(until("holds 2000 MB"), "lease not registered: {}", said());
     let jobs = String::from_utf8(admit(&base).arg("jobs").output().unwrap().stdout).unwrap();
     assert!(!jobs.contains("disk"), "a lease listed as running work: {jobs}");
-    // Fits only once the lease's 2000 MB come back: the lease (rank 0) is asked by this rank 2 request.
+    // Fits only once the lease's 2000 MB come back: the lease (rank 0) is asked by this request.
     let asker_max = (left + 1_000).to_string();
-    let mut asker = admit(&base).args(["run", "--name", "asker", "--priority", "2", "--max", &asker_max, "--"]).args(role_args(&me)).env(ROLE, "exit:0").stderr(Stdio::null()).spawn().unwrap();
+    let mut asker = admit(&base).args(["run", "--name", "asker", "--priority", priority, "--max", &asker_max, "--"]).args(role_args(&me)).env(ROLE, "exit:0").stderr(Stdio::null()).spawn().unwrap();
     let kept = until("the lease stays held");
     let alive = hold.try_wait().unwrap().is_none();
     let _ = asker.kill();

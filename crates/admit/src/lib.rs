@@ -689,9 +689,9 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
                 // Less important jobs that yield are asked to give way, the fewest that make room (pure:
                 // admit_decide::yield_plan); held lists the ledger jobs first, in `entries` order.
-                // Idle: measured by the kernel's processor time over `idle-window-s`, for EVERY job (DESIGN.md
-                // section 12, 2026-12-20: never the job's own consent, never a job spared by name).
-                // `next_look` = when an undecided one can be decided (the wait wakes then).
+                // Idle: measured by the kernel's processor time over `idle-window-s`, for EVERY job (DESIGN.md section 12:
+                // never its consent, never spared by name); `next_look` = when an undecided one can be decided.
+                let working = entries.iter().any(|(p, _, _)| !lease_mark(p).exists());
                 let now = unix_ms();
                 let window_ms = settings.idle_window_s.saturating_mul(1000);
                 let mut next_look: Option<u64> = None;
@@ -699,7 +699,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let mut steps: Vec<Option<admit_decide::IdleStep>> = Vec::with_capacity(entries.len());
                 for (i, (path, _, _)) in entries.iter().enumerate() {
                     steps.push(None);
-                    let step = cpu.get(i).copied().flatten().map(|c| admit_decide::idle_step(samples.get(path).copied(), (now, c), window_ms, settings.idle_busy_pct));
+                    let step = admit_decide::time_worked(cpu.get(i).copied().flatten(), lease_mark(path).exists()).map(|c| admit_decide::idle_step(samples.get(path).copied(), (now, c), window_ms, settings.idle_busy_pct));
                     if let Some(s) = &step {
                         samples.insert(path.clone(), s.first);
                     }
@@ -724,7 +724,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                     .filter_map(|(i, (path, _, e))| {
                         let born = path.file_name()?.to_str().and_then(admit_decide::parse_ledger_name)?.1;
                         let overtime = admit_decide::overtime(settings.hold_limit_s, held_ms(path));
-                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: steps[i].is_some_and(|s| s.idle), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()), overtime })
+                        Some(admit_decide::Candidate { held: i, rank: e.rank, born, idle: admit_decide::nothing_lost(steps[i], lease_mark(path).exists(), working), needed: admit_decide::is_needed(&e.name, &[], &live_needs), own: req.needs.contains(&e.name.as_str()), overtime })
                     })
                     .collect();
                 let want = asks;

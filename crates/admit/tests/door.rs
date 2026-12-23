@@ -69,13 +69,16 @@ fn eater() {
         Ok("nest") => {
             let me = std::env::current_exe().unwrap();
             let req = admit::Request { name: "nested", max_mb: 64, priority: 1, cores: Some((1, 64)), wait: false, ..Default::default() };
+            // Alive until its ledger line is read: a job that already ended has left the ledger (macOS red, 19/12).
             let mut j = admit::run(&req, &me, |c| {
-                c.args(["--exact", "eater", "--test-threads=1", "--quiet"]).env(ROLE, "eat:1").stdout(Stdio::null()).stderr(Stdio::null());
+                child("hold")(c);
+                c.stdin(Stdio::piped());
             })
             .expect("a build started from inside a door job was refused its parent's cores");
             let parent: u32 = std::env::var(admit::CORES_VAR).unwrap().parse().unwrap();
             assert_eq!(j.hold().cores(), Some(parent));
-            assert!(admit::running().iter().any(|r| r.name == "nested" && r.cores.is_none()), "a nested job's cores counted twice");
+            assert!(admit::running().iter().any(|r| r.name == "nested" && r.cores.is_none()), "a nested job's cores counted twice, or its line is absent: {:?}", admit::running().iter().map(|r| (r.name.clone(), r.cores)).collect::<Vec<_>>());
+            drop(j.child().stdin.take());
             assert!(j.wait().unwrap().success());
         }
         // `nest-mem`: inside a door job that may still take almost all memory left, asks 1 GB WITHOUT waiting.
@@ -456,7 +459,11 @@ fn door() {
     case(9);
     // 9. Nested: a build started from INSIDE a door job holding every core gets its parent's cores at once (it would
     //    otherwise wait for its own parent: forever), and its ledger line counts no core a second time.
-    let mut parent = admit::run(&cores("parent build", 1, usable, usable), &me, child("nest")).expect("parent admitted");
+    let mut parent = admit::run(&cores("parent build", 1, usable, usable), &me, |c| {
+        child("nest")(c);
+        c.arg("--nocapture").stderr(Stdio::inherit()); // its own words when it goes red
+    })
+    .expect("parent admitted");
     assert!(parent.wait().unwrap().success(), "the nested build waited, was refused, or was counted twice");
 
     case(10);
