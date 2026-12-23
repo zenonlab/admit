@@ -61,6 +61,13 @@ fn deaths_after(deaths: u32, lived: Duration) -> u32 {
     if lived >= LIVED { 1 } else { deaths + 1 }
 }
 
+/// After a file that does not start, `waited` in front of its folder. Back before `REPROVE` = the folder moved: somebody
+/// is installing there, which is no death. 🛑 NEVER count such a look: on 2026-12-23 (macOS CI) the few file moves of one
+/// install used up every try in milliseconds, and the good file came to a supervisor that had left.
+fn deaths_after_no_start(deaths: u32, waited: Duration) -> u32 {
+    if waited < REPROVE { deaths } else { deaths + 1 }
+}
+
 /// DECLARED times. A new file may still be being written (nobody signals the end of a copy): looked at again after
 /// `REPROVE`, `PROOFS` times, then only at the folder's next change. A proof that hangs is cut at `PROOF_MOST`. `NET` =
 /// the safety net of a watch the system could not give.
@@ -113,11 +120,12 @@ pub fn supervise(exe: &Path, args: &[String], probe: &str) -> u8 {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("admit: {} does not start: {e}", exe.display());
-                deaths += 1;
+                let asked = Instant::now();
+                let _ = os::wait_any_exit(&[], folder.as_ref(), Some(REPROVE));
+                deaths = deaths_after_no_start(deaths, asked.elapsed());
                 if deaths >= QUICK_DEATHS {
                     return 1;
                 }
-                let _ = os::wait_any_exit(&[], folder.as_ref(), Some(REPROVE));
                 continue 'start;
             }
         };
@@ -203,6 +211,12 @@ mod tests {
         assert_eq!(deaths_after(0, Duration::ZERO), 1);
         assert_eq!(deaths_after(3, LIVED - Duration::from_millis(1)), 4);
         assert_eq!(deaths_after(4, LIVED), 1);
+    }
+
+    #[test]
+    fn a_folder_that_moves_is_an_install_never_a_death() {
+        assert_eq!(deaths_after_no_start(4, Duration::from_millis(3)), 4);
+        assert_eq!(deaths_after_no_start(4, REPROVE), 5);
     }
 
     #[test]

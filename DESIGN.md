@@ -83,7 +83,8 @@ so ONE sentinel per machine:
 - never older than its file, never replaced beside a job (2026-12-17: a stale one ran for days and removed live
   entries; 2026-12-23: one restarted by hand beside a build took every program down): the process the service
   manager starts only KEEPS the one that holds the boxes (`supervise`). It starts it again when it dies (five quick
-  deaths in a row: it gives up, the service manager says so and tries later), and when its file is replaced, proves
+  deaths in a row: it gives up, the service manager says so and tries later; a file moved in its folder is an install,
+  never a death), and when its file is replaced, proves
   the new one (`--plan`) and starts it at the first moment no job runs through the door. An install is a file copied,
   nothing to stop. The holder ends with its keeper, so there are never two. Declared: the keeper itself is replaced
   at the next session, and nothing here kills anything but its own child. An admit of an older build still running

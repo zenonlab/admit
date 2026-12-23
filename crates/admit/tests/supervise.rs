@@ -130,6 +130,13 @@ fn a_supervised_program_follows_its_file_and_never_beside_a_job() {
     until("the running one stayed, alive, beside a broken file", || !dir.join("die").exists());
     assert_eq!(starts(&dir), 3, "a broken file took over");
 
+    // An install moves several files: each wakes the supervisor in front of a file that does not start yet. Counted as
+    // deaths, they used up its tries and it left before the good file came (macOS CI, 2026-12-23).
+    for i in 0..8 {
+        std::fs::write(dir.join(format!("moving-{i}")), "").unwrap();
+        std::thread::sleep(Duration::from_millis(100)); // DECLARED time: one wake for each file, never one for all
+    }
+    assert!(sup.try_wait().unwrap().is_none(), "the supervisor left while files were moving");
     install(&dir, 3, None);
     // At least: a file put down between the look at its date and the start is started, then taken for a new one and
     // started again (macOS CI, 2026-12-23: five starts, the fourth never seen alone). A replacement is never missed.
