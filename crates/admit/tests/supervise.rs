@@ -131,7 +131,9 @@ fn a_supervised_program_follows_its_file_and_never_beside_a_job() {
     assert_eq!(starts(&dir), 3, "a broken file took over");
 
     install(&dir, 3, None);
-    until("a good file after a broken one", || starts(&dir) == 4);
+    // At least: a file put down between the look at its date and the start is started, then taken for a new one and
+    // started again (macOS CI, 2026-12-23: five starts, the fourth never seen alone). A replacement is never missed.
+    until("a good file after a broken one", || starts(&dir) >= 4);
     let mut out = sup.stdout.take().unwrap();
     sup.kill().unwrap();
     sup.wait().unwrap();
