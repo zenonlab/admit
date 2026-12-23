@@ -12,7 +12,7 @@ pub mod cores;
 pub mod guest;
 mod jobs;
 pub use guest::wsl_reads;
-pub use jobs::{BUILD_MARK, build_of, ended, listed_as_work, older_build, service_of};
+pub use jobs::{BUILD_MARK, build_of, ended, listed_as_work, older_build, service_of, signal_target};
 pub mod plan;
 pub mod room;
 

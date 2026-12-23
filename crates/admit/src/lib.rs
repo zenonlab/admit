@@ -25,17 +25,17 @@ use std::process::{Child, Command, ExitStatus};
 pub use admit_decide::{Held, Refusal, Settings};
 /// The pure decisions, for callers that size a job themselves (`admit` the program: learned ceilings).
 pub use admit_decide as decide;
-
 mod exe;
 mod held;
 mod listing;
 mod report;
+mod signal;
 pub use exe::{build_of, hold_while, own_exe, programs_named, supervise};
 use held::held_from;
 pub use listing::{Running, running};
 use report::WaitReport;
 pub use report::{WAIT_REPORT_VAR, Waiting, granted_cores, waiting};
-
+pub use signal::{end_group, end_one};
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

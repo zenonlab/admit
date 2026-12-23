@@ -152,12 +152,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 /// SIGTERM would hold the room forever. Windows: nothing here, the caller drops the hold, which closes the job
 /// and ends the whole tree (KILL_ON_JOB_CLOSE).
 fn stop_tree(pid: u32) {
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status();
-    }
-    #[cfg(windows)]
-    let _ = pid;
+    admit::end_group(pid);
 }
 
 /// One look at a learned job: its biggest peak so far, and whether it ever hit its ceiling.

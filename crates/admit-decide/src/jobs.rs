@@ -51,9 +51,27 @@ pub fn service_of(cgroup: &str, root: bool) -> Option<&str> {
     (unit.ends_with(".service") && !unit.starts_with("user@") && users != root).then_some(unit)
 }
 
+/// What a signal is sent to: `pid` alone, or the group it leads (`group`, a negative number, kill(2)). `None` = refused.
+/// 🛑 0 is the caller's OWN group and -1 EVERY process of the machine: neither is ever a target, nor process 1, nor a
+/// number too big for a pid, which would turn negative (2026-12-23: a whole server ended by `kill(-1)`).
+pub fn signal_target(pid: u32, group: bool) -> Option<i32> {
+    let pid = i32::try_from(pid).ok().filter(|p| *p > 1)?;
+    Some(if group { -pid } else { pid })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signal_never_targets_everyone_nor_the_caller_itself() {
+        for pid in [0, 1, u32::MAX, 1 << 31, (1 << 31) + 1] {
+            assert_eq!((signal_target(pid, true), signal_target(pid, false)), (None, None), "{pid}");
+        }
+        assert_eq!(signal_target(1_398_999, true), Some(-1_398_999), "the whole number, never its first digit");
+        assert_eq!(signal_target(1_398_999, false), Some(1_398_999));
+        assert_eq!(signal_target(2, true), Some(-2));
+    }
 
     #[test]
     fn a_build_is_read_from_the_programs_own_bytes() {

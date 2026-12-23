@@ -662,8 +662,8 @@ pub fn stop_job(pid: u32, key: Option<&str>) -> bool {
             return true;
         }
     }
-    // SAFETY: a signal to one pid the ledger names (alive: checked by live_entries).
-    unsafe { kill(pid as c_int, 9) == 0 }
+    // One pid the ledger names (alive: checked by live_entries).
+    crate::end_one(pid)
 }
 
 /// The desktop's shell is a cgroup on Linux (`session.slice`), never one process.
