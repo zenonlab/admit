@@ -232,6 +232,16 @@ fn a_lease_keeper_ends_when_its_holder_is_gone() {
     assert!(gone, "the keeper outlives its holder: its lease would stay in the ledger");
 }
 
+/// 2026-12-23: the linker had dropped the mark from the sentinel; `admit status` called the new one old. Sabotage: the
+/// sentinel's `carry` removed.
+#[test]
+fn every_admit_program_carries_the_same_build_mark_in_its_file() {
+    let of = |file: &str| admit::build_of(std::path::Path::new(file));
+    let mine = of(env!("CARGO_BIN_EXE_admit"));
+    assert!(mine.is_some_and(|m| m > 0), "admit carries no mark");
+    assert_eq!(of(env!("CARGO_BIN_EXE_admit-sentinel")), mine, "the sentinel's file says another build, or none");
+}
+
 /// 2026-12-17: an old sentinel ran on for days beside the new one, and nothing said so. Here the old one is this test
 /// binary under the sentinel's name (no mark, like every admit from before marks); a program of THIS build is not named.
 #[cfg(not(target_os = "macos"))]

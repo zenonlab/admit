@@ -42,7 +42,8 @@ pub fn end_one(_: u32) -> bool {
     false
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod tests {
     #[test]
     fn windows_never_claims_to_have_signalled_anything() {
@@ -50,7 +51,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read};

@@ -4,9 +4,14 @@
 
 use admit::decide::{BUILD_MARK, build_of, older_build};
 
-/// This build's mark, in the file of EVERY admit program (`#[used]`: kept even where nothing reads it).
-#[used]
+/// This build's mark, in the file of EVERY admit program.
 static MARK: &str = concat!("admit-build-mark:", env!("ADMIT_BUILD"), ";");
+
+/// Keeps the mark in the file of a program that never reads it: each `main` calls it. 🛑 NEVER `#[used]` instead: it
+/// holds the compiler only, the Windows linker dropped the mark (2026-12-23: the sentinel just replaced was named old).
+pub fn carry() {
+    std::hint::black_box(MARK);
+}
 
 /// `admit status`'s last lines: one per running admit older than this program, with what to do about it.
 pub fn older_running() -> Vec<String> {
