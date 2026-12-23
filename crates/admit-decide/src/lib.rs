@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod cores;
+pub mod guest;
+pub use guest::wsl_reads;
 mod jobs;
 pub use jobs::{ended, listed_as_work, service_of};
 pub mod plan;
@@ -866,21 +868,6 @@ pub fn wsl_unit_cgroup_file(unit: &str) -> String {
 pub fn cgroup_bytes_to_mb(text: &str) -> Option<u64> {
     let b: u64 = text.trim().parse().ok()?;
     Some(b.div_ceil(1024 * 1024))
-}
-
-/// The reads one decision makes: ONE per distribution, whatever the number of jobs, each listing its units once
-/// (first-seen order). 🛑 NEVER one read per job: each read is a `wsl.exe` start (~0.2 s) under the MACHINE lock,
-/// so N jobs would hold every door N times longer (the cost must grow with the distributions, never the jobs).
-pub fn wsl_reads<'a>(units: &[(&'a str, &'a str)]) -> Vec<(&'a str, Vec<&'a str>)> {
-    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
-    for &(distro, unit) in units {
-        match out.iter_mut().find(|(d, _)| *d == distro) {
-            Some((_, us)) if !us.contains(&unit) => us.push(unit),
-            Some(_) => {}
-            None => out.push((distro, vec![unit])),
-        }
-    }
-    out
 }
 
 /// `head -v -n 1 <file>...` output to (file, MB): each file's block is `==> <file> <==` then its first line. A file

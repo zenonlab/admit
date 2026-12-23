@@ -254,6 +254,7 @@ decided by the kernel's own counts (never a list of programs), and each one has 
 | A claim nobody can satisfy blocks smaller requests | a request the door's own jobs cannot help (`door_cannot_help`) writes its claim `^<p>o`, counted by no one (backfill) | `a_claim_waiting_only_for_outside_memory_holds_back_no_one` |
 | Two requests waiting on each other's claims | the same: a hopeless claim holds nothing; a claim the door can satisfy is held only against LESS important requests (no cycle by rank) | same |
 | An endless wait | past `wait-limit-s` the waiter gives up, says so first, its claim goes; the holder keeps the room | `a_wait_gives_up_at_its_limit_and_keeps_nothing` |
+| A job that runs inside WSL waits for memory its own Linux already freed (2026-12-23: a build ended, the VM starting in the same Linux waited 49 s; Linux hands freed pages back to Windows over about 30 s) | when it does not fit as Windows counts, what the WSL machine holds beyond what its Linux uses is counted as left for IT alone, never more than Linux says is free, than the job asks, than half the floor; unreadable = nothing added | `memory_linux_freed_counts_for_a_job_inside_it`, `the_credit_never_passes_its_bounds`, `only_a_job_inside_wsl_that_does_not_fit_counts_what_its_linux_freed` |
 | A silent wait | every `wait-report-s`, one line: what is asked, since when, who holds the room | `a_long_wait_says_what_it_waits_for` |
 | A job busy at first then idle | the window restarts at each busy reading: idle means quiet over the LAST window | `is_idle` |
 

@@ -27,8 +27,10 @@ pub use admit_decide::{Held, Refusal, Settings};
 pub use admit_decide as decide;
 
 mod exe;
+mod held;
 mod listing;
 pub use exe::own_exe;
+use held::held_from;
 pub use listing::{Running, running};
 
 #[cfg(windows)]
@@ -599,54 +601,6 @@ pub fn enforce_yield(grace_s: u64) -> usize {
         .count()
 }
 
-/// The ledger jobs FIRST, in `entries` order (`run` names a job to ask by its index), then the reserves.
-/// What every ledger job holds (in `entries` order, then the reserves), and each ledger job's processor time in ms
-/// (`None` = unreadable: never called idle). The WSL units' memory AND processor time come from the SAME read.
-fn held_from(entries: &[(PathBuf, u32, admit_decide::Entry)], settings: &Settings) -> (Vec<Held>, Vec<Option<u64>>) {
-    let mut held = Vec::new();
-    let mut cpu = Vec::new();
-    // Jobs whose memory lives in a WSL unit: ALL read first, ONE wsl.exe per distribution (admit_decide::wsl_reads).
-    let marks: Vec<Option<String>> = entries.iter().map(|(path, _, _)| fs::read_to_string(wsl_mark(path)).ok()).collect();
-    let units: Vec<Option<(&str, &str)>> = marks.iter().map(|m| m.as_deref().and_then(admit_decide::parse_wsl_unit)).collect();
-    let wanted: Vec<(&str, &str)> = units.iter().flatten().copied().collect();
-    let mut measured: Vec<((String, String), (Option<u64>, Option<u64>))> = Vec::new();
-    for (distro, us) in admit_decide::wsl_reads(&wanted) {
-        let files: Vec<String> = us.iter().flat_map(|u| [admit_decide::wsl_unit_cgroup_file(u), admit_decide::wsl_unit_cpu_file(u)]).collect();
-        let text = os::wsl_head(distro, &files);
-        measured.extend(us.iter().zip(admit_decide::wsl_unit_reads(&us, &text)).map(|(u, r)| ((distro.to_string(), u.to_string()), r)));
-    }
-    for ((path, pid, entry), unit) in entries.iter().zip(&units) {
-        let pid = *pid;
-        cpu.push(match unit {
-            Some((d, u)) => admit_decide::unit_read(&measured, d, u).1,
-            None => os::job_cpu_ms(pid, entry.key.as_deref()),
-        });
-        // A lease holds memory outside any process: all of it already used (out of « memory left »), all of it
-        // given back when released.
-        if let Some(mb) = fs::read_to_string(lease_mark(path)).ok().as_deref().and_then(admit_decide::parse_lease) {
-            held.push(Held { name: format!("{} (lease, pid {pid})", entry.name), max_mb: mb, used_mb: Some(mb) });
-            continue;
-        }
-        // Its beside part is held whole: nothing tells how much of it the job already wrote.
-        // A job whose memory lives in a WSL unit: that unit's cgroup memory (unreadable = None = counted whole).
-        let used = match unit {
-            Some((d, u)) => admit_decide::unit_read(&measured, d, u).0,
-            None => os::job_used_mb(pid, entry.key.as_deref()),
-        };
-        held.push(Held { name: format!("{} (pid {pid})", entry.name), max_mb: entry.max_mb.saturating_add(entry.beside_mb), used_mb: used });
-    }
-    for (name, cap) in &settings.reserves {
-        let used = os::processes_named(name);
-        if used.is_empty() {
-            continue;
-        }
-        // Several processes of the same name share ONE cap (a VM's helpers): their use adds up.
-        let total: Option<u64> = used.iter().try_fold(0u64, |a, u| u.map(|v| a + v));
-        held.push(Held { name: name.clone(), max_mb: *cap, used_mb: total });
-    }
-    (held, cpu)
-}
-
 /// Would a job of `max_mb` start now? (No lock taken: an answer for a human, never a promise.)
 pub fn check(max_mb: u64) -> Result<(), Error> {
     let s = settings()?;
@@ -772,7 +726,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
         if one_at_a_time && !entries.is_empty() {
             held.push(Held { name: "one heavy job at a time (profile small)".into(), max_mb: u64::MAX / 4, used_mb: Some(0) });
         }
-        let left = memory_left_mb();
+        let left = held::left_for(memory_left_mb(), &held, settings.floor_mb, req, held::wsl_memory);
         // The beside part is fixed: what is left for the ceiling is the room minus it.
         let room = left.map(|l| l.saturating_sub(req.beside_mb));
         let want = req.min_mb.map_or(req.max_mb, |min| admit_decide::fit(room, &held, settings.floor_mb, min, req.max_mb));
