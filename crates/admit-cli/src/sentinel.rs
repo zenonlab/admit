@@ -119,13 +119,15 @@ fn relieve(p: &Plan) {
 
 #[cfg(windows)]
 fn hold(p: &Plan, supervisor: u32) -> ExitCode {
-    let bx = match admit::AppsBox::open("Local\\admit-apps", p.apps) {
+    let bx = match admit::AppsBox::open(admit::APPS_BOX, p.apps) {
         Ok(b) => std::sync::Arc::new(b),
         Err(e) => {
             eprintln!("admit sentinel: applications box: {e}");
             return ExitCode::from(1);
         }
     };
+    // Read at every split: what the door's jobs hold and may take is never the programs' room.
+    bx.door_from(admit::door_jobs);
     // A box near its cap: the room is measured again before any program is refused memory.
     let again = std::sync::Arc::downgrade(&bx);
     bx.on_short(move || {
@@ -147,13 +149,15 @@ fn hold(p: &Plan, supervisor: u32) -> ExitCode {
         eprintln!("admit sentinel: no desktop shell in this session: nothing to box");
         return ExitCode::from(1);
     };
-    bx.set_door(&admit::door_jobs());
     eprintln!("admit sentinel: {} process(es) boxed", bx.adopt_tree(root, &keep));
     let born = std::sync::Arc::clone(&bx);
     std::thread::spawn(move || {
         while let Some(pid) = born.next_born(u32::MAX) {
             let _ = born.adopt(pid);
         }
+        // Never a sentinel that lives on without hearing its boxes: its supervisor starts another.
+        eprintln!("admit sentinel: the boxes' port is gone: starting afresh");
+        std::process::exit(1);
     });
     let (Some(low), Some(high)) = (admit::LowMemory::new(), admit::LowMemory::high()) else {
         eprintln!("admit sentinel: the kernel's memory events are unavailable");
@@ -169,7 +173,6 @@ fn hold(p: &Plan, supervisor: u32) -> ExitCode {
             }
         }
         // A process born outside the shell's tree is boxed here at the latest (DESIGN.md section 9).
-        bx.set_door(&admit::door_jobs());
         bx.adopt_tree(root, &keep);
         relieve(p);
         replan(&bx);
@@ -186,7 +189,6 @@ fn hold(p: &Plan, supervisor: u32) -> ExitCode {
 fn replan(bx: &admit::AppsBox) {
     match decide() {
         Ok(p) => {
-            bx.set_door(&admit::door_jobs());
             if let Err(e) = bx.set_room(p.apps) {
                 eprintln!("admit sentinel: cap {}: {e}", p.apps.mb());
             }

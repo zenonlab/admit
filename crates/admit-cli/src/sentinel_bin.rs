@@ -6,6 +6,9 @@
 // attribute: there the service manager owns stdio.
 #![windows_subsystem = "windows"]
 
+// Only its mark is used here: `admit status` reads it from this program's file.
+#[allow(dead_code)]
+mod mark;
 mod sentinel;
 
 use std::process::ExitCode;

@@ -18,6 +18,23 @@ pub fn ended(name: &str, code: Option<i32>, signal: Option<i32>) -> (i32, Option
     }
 }
 
+/// What an admit program carries in its own file, followed by its build's number and `;`: read from the FILE a process
+/// runs, so any admit, however old, can be told apart without asking it and without a list of places.
+pub const BUILD_MARK: &str = "admit-build-mark:";
+
+/// The build number written in a program's bytes. `None` = no mark: a build from before marks, so older than any marked
+/// one. The mark alone (this very constant, in a program that reads marks) is no number and is passed over.
+pub fn build_of(program: &[u8]) -> Option<u64> {
+    let mark = BUILD_MARK.as_bytes();
+    let after = program.windows(mark.len()).enumerate().filter(|(_, w)| *w == mark).map(|(at, _)| &program[at + mark.len()..]);
+    after.filter_map(|rest| std::str::from_utf8(&rest[..rest.iter().take(21).position(|b| *b == b';')?]).ok()?.parse().ok()).next()
+}
+
+/// Whether a program built as `theirs` is older than `mine`.
+pub fn older_build(theirs: Option<u64>, mine: u64) -> bool {
+    theirs.is_none_or(|t| t < mine)
+}
+
 /// The service this process runs in, read from its `/proc/self/cgroup`, when the SAME manager makes the job's
 /// scope (`root`: the system manager, otherwise the user's own): the scope is bound to it, so stopping the service
 /// stops the job. `None` = not in a service of that manager (a terminal, a desktop session, a container without
@@ -37,6 +54,22 @@ pub fn service_of(cgroup: &str, root: bool) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_is_read_from_the_programs_own_bytes() {
+        let file = |tail: &str| [b"\x7fELF\xff", BUILD_MARK.as_bytes(), b"\0text ", BUILD_MARK.as_bytes(), tail.as_bytes()].concat();
+        assert_eq!(build_of(&file("1798000000;\0")), Some(1798000000), "the bare constant before it is passed over");
+        assert_eq!(build_of(&file("1798000000")), None, "never a number cut short");
+        assert_eq!(build_of(&file("")), None);
+        assert_eq!(build_of(b"an admit from before marks"), None);
+    }
+
+    #[test]
+    fn only_a_build_before_mine_is_older_and_an_unmarked_one_is() {
+        assert!(older_build(Some(1), 2));
+        assert!(!older_build(Some(2), 2) && !older_build(Some(3), 2));
+        assert!(older_build(None, 0));
+    }
 
     #[test]
     fn a_lease_is_never_listed_as_work() {

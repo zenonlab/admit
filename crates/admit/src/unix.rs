@@ -144,6 +144,16 @@ pub fn processes_named(name: &str) -> Vec<Option<u64>> {
     out
 }
 
+/// Every process whose program is `name`, and the file it runs (`/proc/<pid>/exe`: the very file it started from, even
+/// replaced since; opened, never resolved to a path; the program reading it needs the same account, or root).
+/// macOS: empty (no process list without private interfaces).
+pub fn programs_named(name: &str) -> Vec<(u32, Option<PathBuf>)> {
+    let Ok(rd) = fs::read_dir("/proc") else { return Vec::new() };
+    let pids = rd.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+    let named = pids.filter(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == name));
+    named.map(|pid| (pid, Some(PathBuf::from(format!("/proc/{pid}/exe"))))).collect()
+}
+
 /// Resident MB of every process of the machine (Linux `/proc/<pid>/comm` + `VmRSS`), for a refusal to name who
 /// holds the memory outside the door. macOS: empty (no process list without private interfaces), so a refusal
 /// there names only the door's own holders.
@@ -303,6 +313,11 @@ pub fn life_before(dir: &Path, cmd: &mut Command) -> Life {
         });
     }
     Life(Some((p, f)))
+}
+
+/// Windows starts the job here (`win::let_go`); a unit or a plain child already runs, in its own cgroup.
+pub fn let_go(_child: &Child, _max_mb: u64) -> io::Result<()> {
+    Ok(())
 }
 
 /// Writes the entry: through the locked provisional file when there is one (renamed onto the entry, the lock goes

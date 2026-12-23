@@ -232,6 +232,37 @@ fn a_lease_keeper_ends_when_its_holder_is_gone() {
     assert!(gone, "the keeper outlives its holder: its lease would stay in the ledger");
 }
 
+/// 2026-12-17: an old sentinel ran on for days beside the new one, and nothing said so. Here the old one is this test
+/// binary under the sentinel's name (no mark, like every admit from before marks); a program of THIS build is not named.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_older_admit_left_running_is_named_by_status() {
+    let base = std::env::temp_dir().join(format!("admit-older-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
+    let old = base.join(format!("admit-sentinel{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(me(), &old).unwrap();
+    let mark = base.join("up");
+    let mut left = Command::new(&old).args(&role_args(&old)[1..]).env(ROLE, format!("yield:{}", mark.display())).stdout(Stdio::null()).spawn().unwrap();
+    let mut current = Command::new(env!("CARGO_BIN_EXE_admit")).arg("keep-lease").stdin(Stdio::piped()).spawn().unwrap();
+    for _ in 0..500 {
+        if mark.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let o = admit(&base).arg("status").output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    for c in [&mut left, &mut current] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(said.contains(&format!("admit-sentinel (pid {}) runs an OLDER build", left.id())), "{said}");
+    assert!(!said.contains(&format!("(pid {})", current.id())), "a program of this build is not old: {said}");
+}
+
 /// 2026-12-17: a fake PC lease whose release failed ended anyway and left 5.5 GB uncounted. A more important
 /// request asks the lease; its release (here: exit 3) fails; the lease says so and STAYS held, the asker waits on.
 #[test]

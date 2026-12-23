@@ -49,7 +49,7 @@ Attacks measured on a real Windows desktop (2026-12-09), each one a test:
   desktop), so any one family may take all the free room; the kernel warns halfway and the room is split
   again: a runaway halves the room at each warning and is stopped when none is left. A program in no job never
   joins a box nested in a foreign job (it would die with that job). The door's own jobs are never boxed again
-  and what they may still take is kept out of the room.
+  and what they may still take is kept out of the room (`ADMIT_APPS_BOX` names other boxes: a test's own).
 - The door's promise taken off a room already made safe (2026-12-23, a sentinel restarted beside a build): nothing
   was left, every program was capped at what it held and died at once. Answer: one pure sum (`room::Room::plan`)
   takes the promise off BEFORE the guarantee (what the session holds + the floor, bounded by the memory really
@@ -64,6 +64,16 @@ Attacks measured on a real Windows desktop (2026-12-09), each one a test:
 - Boxes lost at a restart: a kernel object's name dies with its last handle, never with its processes; a
   restarted sentinel could not reopen its boxes, which lived on with stale caps. Answer: the shell keeps a copy
   of each box's handle (the names live as long as the desktop).
+- A sentinel deaf to the boxes it reopened (2026-12-23, a session refused memory with 12.9 GB free): a job keeps the
+  completion port it was given and refuses another, so the kernel kept reporting to the sentinel that was gone, and
+  every cap stayed frozen. Answer: the old port is taken off before ours is set (`listen`; test
+  `a_replaced_sentinel_still_hears_its_boxes`), a refusal is said.
+- A job of the door filling its asker's box (same day: a 4 GB virtual machine admitted from the session took that
+  session's room in one allocation, faster than any warning). Answer: the job BRINGS its ceiling into the box it is
+  born in, before its first instruction (`let_go`, its ledger entry already written), and every split counts it apart
+  from the programs beside it (`Room::split_with`; the door's jobs are read again at each split, and once more after
+  it: a job written meanwhile is never narrowed). One number per box is all the kernel offers: until the job ends,
+  the programs beside it could use what it leaves free of its ceiling; the box's warning then has the room split again.
 
 ## 4. The sentinel (the one exception to "no daemon")
 admit stays a library compiled into programs. A freeze cannot be prevented without someone holding the boxes,
@@ -76,7 +86,9 @@ so ONE sentinel per machine:
   deaths in a row: it gives up, the service manager says so and tries later), and when its file is replaced, proves
   the new one (`--plan`) and starts it at the first moment no job runs through the door. An install is a file copied,
   nothing to stop. The holder ends with its keeper, so there are never two. Declared: the keeper itself is replaced
-  at the next session, and nothing here kills anything but its own child;
+  at the next session, and nothing here kills anything but its own child. An admit of an older build still running
+  (a job's own, a copy nobody refreshed) is NAMED by `admit status`: every admit program carries its build's number
+  in its file, read from the file each process runs (macOS lists no process: nothing is said there);
 - its own memory reserved at start, high priority: it never starves at the moment it is needed;
 - adopts every process already running when it starts, then every new one (a few milliseconds before a process
   is boxed: declared hole, measured by a test);
@@ -170,8 +182,9 @@ and does not (stopped by the kernel after a grace) · Linux without systemd (cgr
 - The first run of an unseen program has no curve: it starts at `learn-first-mb`.
 
 - Windows, several families: between a kernel warning and the re-split (the sentinel's thread wakes on the
-  port), two families growing at once can pass the total by what they grew in that time; a lost warning (the
-  port does not guarantee delivery) is caught by the low-memory event.
+  port), two families growing at once can pass the total by what they grew in that time. A lost warning or birth (the
+  port does not guarantee delivery) is seen by the sentinel's own look at the boxes, every 15 s (`look_again`; until
+  2026-12-23 only the low-memory event caught it, which never comes while the machine has room).
 
 ## 10. Cores: the same door, never a second one
 A heavy job takes memory AND cores; two doors would be two ledgers, two locks and two judges that can disagree

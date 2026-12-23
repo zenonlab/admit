@@ -30,7 +30,7 @@ mod exe;
 mod held;
 mod listing;
 mod report;
-pub use exe::{hold_while, own_exe, supervise};
+pub use exe::{build_of, hold_while, own_exe, programs_named, supervise};
 use held::held_from;
 pub use listing::{Running, running};
 use report::WaitReport;
@@ -472,7 +472,7 @@ pub fn has_desktop() -> bool {
 }
 
 #[cfg(windows)]
-pub use os::{AppsBox, LowMemory};
+pub use os::{APPS_BOX, AppsBox, LowMemory};
 #[cfg(target_os = "linux")]
 pub use os::{Pressure, set_slice};
 
@@ -701,7 +701,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 let entry = dir.join(format!("{}-{start}", child.id()));
                 let line = admit_decide::ledger_line(req.max_mb, req.beside_mb, &key, admit_decide::Rank { priority: req.priority, yields: req.yields || req.idle_stop, idle_stop: req.idle_stop }, if nested.is_some() { None } else { given }, req.name);
                 // Written BEFORE the lock is released: no other door can decide without counting this job.
-                if let Err(e) = os::write_entry_alive(life, &entry, &line, &child) {
+                if let Err(e) = os::write_entry_alive(life, &entry, &line, &child).and_then(|()| os::let_go(&child, req.max_mb)) {
                     drop(kernel);
                     return Err(Error::Os(format!("ledger entry {}: {e}", entry.display())));
                 }

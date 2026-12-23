@@ -25,6 +25,7 @@
 //! stderr), 2 = bad usage.
 //! ⚠️ NEVER a second way of deciding: everything goes through `admit::run`; this file only parses and relays.
 
+mod mark;
 mod sentinel;
 
 use std::process::ExitCode;
@@ -357,6 +358,9 @@ fn status() -> ExitCode {
     for j in admit::running() {
         let c = j.cores.map_or("undeclared (counted as none)".to_string(), |c| c.to_string());
         println!("  {} (pid {}, priority {}) cores {c}", j.name, j.pid, j.priority);
+    }
+    for old in mark::older_running() {
+        println!("{old}");
     }
     ExitCode::SUCCESS
 }

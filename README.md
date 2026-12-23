@@ -86,7 +86,7 @@ signal N on Unix: said on stderr, exit 128 + N); refused
 programs outside the door, each name summed over its processes: Windows private commit, Linux resident memory,
 macOS none); bad usage = 2. With `--yields`, a more important job's ask stops the command's
 whole tree and admit starts it again once the door lets it back: the caller sees one run. `--no-window`
-(Windows) starts it without a console. `--wsl-unit <distro>/<unit>`: see `wsl_unit` above. `status` prints memory left, the floor and every holder. `jobs` prints
+(Windows) starts it without a console. `--wsl-unit <distro>/<unit>`: see `wsl_unit` above. `status` prints memory left, the floor and every holder, then names every running admit of an older build (its number is read from the file it runs; Windows, Linux). `jobs` prints
 one line per running job, `<pid> TAB <priority> TAB <yields y|n> TAB <age s|-> TAB <name>` (a stable form for tools: a
 coding-agent hook names development work left running), only those below priority P with `--below P`; a lease is
 memory declared, no work running: `status` shows it, `jobs` never lists it. It answers under the machine lock, so a job

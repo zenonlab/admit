@@ -63,12 +63,14 @@ fn role() {
             let v = vec![1u8; p.next().unwrap().parse::<usize>().unwrap() << 20];
             std::process::exit(i32::from(v[v.len() / 2] != 1));
         }
-        // A runaway: waits DELAY ms, grows by CHUNK MB (touched) until refused or MAX MB, prints what it got.
+        // A runaway: waits DELAY ms, grows by CHUNK MB (touched) until refused or MAX MB, prints what it got; a 4th
+        // number = a rest between two chunks, ms.
         Ok(r) if r.starts_with("grow:") => {
             let mut p = r[5..].split(':');
             std::thread::sleep(std::time::Duration::from_millis(p.next().unwrap().parse().unwrap()));
             let chunk: usize = p.next().unwrap().parse().unwrap();
             let max: usize = p.next().unwrap().parse().unwrap();
+            let rest = std::time::Duration::from_millis(p.next().map_or(0, |r| r.parse().unwrap()));
             let mut held: Vec<Vec<u8>> = Vec::new();
             while held.len() * chunk < max {
                 let mut v: Vec<u8> = Vec::new();
@@ -81,9 +83,18 @@ fn role() {
                     v.set_len(chunk << 20);
                 }
                 held.push(v);
+                std::thread::sleep(rest);
             }
             println!("grew {} MB", held.len() * chunk);
             std::process::exit(0);
+        }
+        // Waits, starts a program that lives a while, prints its pid, ends with it.
+        Ok(r) if r.starts_with("kid:") => {
+            std::thread::sleep(std::time::Duration::from_millis(r[4..].parse().unwrap()));
+            // Its own output: the reader of ours stops at the pid, and a closed pipe would end the kid at once.
+            let mut kid = role_cmd("late:20000:1").stdout(std::process::Stdio::null()).spawn().unwrap();
+            println!("kid {}", kid.id());
+            std::process::exit(i32::from(kid.wait().is_err()));
         }
         Ok(r) if r.starts_with("shell:") => {
             let mut p = r[6..].split(':');
@@ -94,6 +105,23 @@ fn role() {
             // The shell allocates AFTER its box-mate failed: it still can (it is outside the box).
             let mine = vec![1u8; 64 << 20];
             std::process::exit(if st.success() { 3 } else if mine[1] == 1 { 0 } else { 4 });
+        }
+        // In a box: `door:<ceiling MB>:<child MB>:<own MB>` waits to be boxed, starts a job by the door that takes its
+        // MB at once and holds it, then takes its own MB beside it: exits 0 if both got their memory.
+        Ok(r) if r.starts_with("door:") => {
+            let n: Vec<u64> = r[5..].split(':').map(|v| v.parse().unwrap()).collect();
+            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            let req = admit::Request { name: "box test", max_mb: n[0], ..Default::default() };
+            let mut job = admit::run(&req, me(), |c| {
+                c.args(["--exact", "role", "--quiet", "--nocapture"]).env(ROLE, format!("hold:{}", n[1]));
+            })
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let mut mine: Vec<u8> = Vec::new();
+            let got = mine.try_reserve_exact((n[2] as usize) << 20).is_ok();
+            let child = job.wait().unwrap().success();
+            println!("job {child} asker {got}");
+            std::process::exit(i32::from(!(child && got)));
         }
         _ => {}
     }
@@ -199,8 +227,7 @@ fn a_runaway_family_grows_to_the_shared_total_and_no_further() {
     assert!((256..=512).contains(&grew), "grew {grew} MB under a total of 512: halfway warnings must hand it the rest, never more");
 }
 
-/// Programs of ONE job share ONE box: a box each would use up the family slots, and past the last one a program
-/// runs without any cap.
+/// Programs of ONE job share ONE box: a box each would leave a dead name behind for every program.
 #[cfg(windows)]
 #[test]
 fn programs_of_one_job_share_one_box() {
@@ -235,6 +262,36 @@ fn programs_of_one_job_share_one_box() {
     }
 }
 
+/// Attack of 2026-12-23: the shell keeps every box's name, so each family gone left a dead one behind; past the 64th a
+/// program ran without any cap. There is no last name, and a sentinel started since finds every box again.
+#[cfg(windows)]
+#[test]
+fn no_number_of_dead_boxes_leaves_a_program_out() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attr: *mut c_void, name: *const u16) -> *mut c_void;
+    }
+    let name = format!("Local\\admit-names-test-{}", std::process::id());
+    // Dead boxes, their names held by this process as the shell holds them.
+    for (kind, n) in (0..200).flat_map(|n| [("s", n), ("f", n)]) {
+        let w: Vec<u16> = format!("{name}-{kind}{n}\0").encode_utf16().collect();
+        // SAFETY: a NUL-terminated name; the job lives as long as this process.
+        assert!(!unsafe { CreateJobObjectW(std::ptr::null_mut(), w.as_ptr()) }.is_null());
+    }
+    let bx = admit::AppsBox::open(&name, exactly(256)).unwrap();
+    let mut kids: Vec<_> = (0..2).map(|_| role_cmd("late:20000:1").spawn().unwrap()).collect();
+    let boxed: Vec<_> = kids.iter().map(|k| bx.adopt(k.id()).map(|()| bx.holds(k.id()))).collect();
+    let next = admit::AppsBox::open(&name, exactly(256)).unwrap();
+    let found = kids.iter().all(|k| next.holds(k.id()));
+    for k in &mut kids {
+        let _ = k.kill();
+        let _ = k.wait();
+    }
+    assert!(boxed.iter().all(|b| matches!(b, Ok(true))), "a program was left without a box: {boxed:?}");
+    assert!(found, "the next sentinel does not see a box past the dead ones");
+}
+
 /// Attack of 2026-12-23: a plan worth nothing (here made before the program held anything: 512 MB for one that needs 800) capped every
 /// program at what it held. The last gate counts again what is held and left: the program goes on.
 #[cfg(windows)]
@@ -261,7 +318,6 @@ fn a_box_running_short_is_planned_again_before_it_refuses() {
     let again = std::sync::Arc::downgrade(&bx);
     bx.on_short(move || {
         if let Some(b) = again.upgrade() {
-            b.set_door(&[]);
             b.set_room(exactly(1024)).unwrap();
         }
     });
@@ -272,6 +328,95 @@ fn a_box_running_short_is_planned_again_before_it_refuses() {
     let out = child.wait_with_output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(said.contains("grew 300 MB"), "refused under a stale plan of 96 MB: {said}");
+}
+
+/// Attack of 2026-12-23 (12.9 GB free, a session refused memory): the kernel kept sending the boxes' warnings to the
+/// port of the sentinel that had been replaced, so the new one was deaf: no birth, no warning, caps frozen for good.
+#[cfg(windows)]
+#[test]
+fn a_replaced_sentinel_still_hears_its_boxes() {
+    let name = format!("Local\\admit-heir-test-{}", std::process::id());
+    let mut shell = role_cmd("late:20000:1").spawn().unwrap();
+    let child = role_cmd("grow:1000:4:300").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    {
+        let first = admit::AppsBox::open(&name, exactly(96)).unwrap();
+        first.watch(shell.id()).unwrap();
+        first.adopt(child.id()).unwrap();
+    }
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, exactly(96)).unwrap());
+    let again = std::sync::Arc::downgrade(&bx);
+    bx.on_short(move || {
+        if let Some(b) = again.upgrade() {
+            b.set_room(exactly(1024)).unwrap();
+        }
+    });
+    let events = std::sync::Arc::clone(&bx);
+    std::thread::spawn(move || while events.next_born(3_000).is_some() {});
+    let out = child.wait_with_output().unwrap();
+    let _ = (shell.kill(), shell.wait());
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("grew 300 MB"), "the warnings still go to the sentinel that is gone: {said}");
+}
+
+/// The class behind it, whatever takes the kernel's voice away (here another program holding the port, which says nothing):
+/// the sentinel looks at its boxes itself. A program past its warning gets room, a program just born is boxed.
+#[cfg(windows)]
+#[test]
+fn a_sentinel_that_hears_nothing_still_looks_at_its_boxes() {
+    use std::io::BufRead;
+    let name = format!("Local\\admit-deaf-test-{}", std::process::id());
+    let mut shell = role_cmd("kid:800").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let child = role_cmd("grow:800:8:240:60").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let bx = std::sync::Arc::new(admit::AppsBox::open(&name, exactly(96)).unwrap());
+    bx.watch(shell.id()).unwrap();
+    bx.adopt(child.id()).unwrap();
+    let _thief = admit::AppsBox::open(&name, exactly(96)).unwrap();
+    let again = std::sync::Arc::downgrade(&bx);
+    bx.on_short(move || {
+        if let Some(b) = again.upgrade() {
+            b.set_room(exactly(1024)).unwrap();
+        }
+    });
+    bx.look_every(std::time::Duration::from_millis(50));
+    let events = std::sync::Arc::clone(&bx);
+    std::thread::spawn(move || while events.next_born(3_000).is_some() {});
+    let lines = std::io::BufReader::new(shell.stdout.take().unwrap()).lines();
+    let kid: u32 = lines.map_while(Result::ok).find_map(|l| l.split("kid ").nth(1)?.trim().parse().ok()).expect("the kid's pid");
+    let said = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned();
+    let boxed = bx.holds(kid);
+    let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &shell.id().to_string()]).output();
+    let _ = shell.wait();
+    assert!(said.contains("grew 240 MB"), "a warning nobody heard froze the box: {said}");
+    assert!(boxed, "a birth nobody heard left the program out of every box");
+}
+
+/// Attack of 2026-12-23: a job the door had admitted (a 4 GB virtual machine) counted in the box of the program that
+/// started it, and that program was refused memory the machine had. With a sentinel sharing the room again, and
+/// with none (one allocation is faster than any sentinel). 200 MB of room to grow, as the real one keeps its floor.
+#[cfg(windows)]
+#[test]
+fn a_job_of_the_door_never_takes_the_room_of_its_asker() {
+    for heard in [true, false] {
+        let name = format!("Local\\admit-asker-test-{}-{heard}", std::process::id());
+        let ledger = std::env::temp_dir().join(format!("admit-asker-{}-{heard}", std::process::id()));
+        std::fs::create_dir_all(&ledger).unwrap();
+        let bx = std::sync::Arc::new(admit::AppsBox::open(&name, admit::decide::room::Room::plan(0, 0, 0, None, 200)).unwrap());
+        let dir = ledger.clone();
+        bx.door_from(move || {
+            let lines = std::fs::read_dir(&dir).unwrap().filter_map(|f| std::fs::read_to_string(f.ok()?.path()).ok());
+            lines.filter_map(|l| l.split_whitespace().find(|w| w.starts_with("Global\\admit-job-")).map(str::to_string)).collect()
+        });
+        if heard {
+            let events = std::sync::Arc::clone(&bx);
+            std::thread::spawn(move || while events.next_born(5_000).is_some() {});
+        }
+        let asker = role_cmd("door:400:300:120").env("ADMIT_APPS_BOX", &name).env("ADMIT_LEDGER", &ledger).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        bx.adopt(asker.id()).expect("boxed");
+        let out = asker.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&ledger);
+        assert!(said.contains("job true asker true"), "sentinel listening {heard}: {said}");
+    }
 }
 
 /// The same attack on Linux, through systemd (DESIGN.md section 3): a slice capped by MemoryMax holds every

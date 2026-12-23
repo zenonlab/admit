@@ -19,6 +19,16 @@ fn replaced_exe(named: PathBuf, is_file: impl Fn(&Path) -> bool) -> PathBuf {
     now.filter(|p| !is_file(&named) && is_file(p)).unwrap_or(named)
 }
 
+/// Every process running a program named `name`: its pid and the file it runs (`None`: unreadable from this account).
+pub fn programs_named(name: &str) -> Vec<(u32, Option<PathBuf>)> {
+    os::programs_named(name)
+}
+
+/// The build of the admit program in `file` (`admit_decide::build_of`); `None` = no mark in it, or unreadable.
+pub fn build_of(file: &Path) -> Option<u64> {
+    super::decide::build_of(&std::fs::read(file).ok()?)
+}
+
 /// What a supervisor does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {

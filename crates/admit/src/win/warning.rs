@@ -33,6 +33,6 @@ pub(super) fn set(job: HANDLE, at_mb: Option<u64>) {
         n.job_memory = mb.max(1) * MB as u64;
         n.flags = LIMIT_JOB_MEMORY;
     }
-    // SAFETY: a local of the documented size. Lost or refused, the kernel's low-memory event still rebalances.
+    // SAFETY: a local of the documented size. Lost or refused, `AppsBox::look_again` sees the box past it.
     unsafe { SetInformationJobObject(job, NOTIFICATION_LIMIT_CLASS, (&n as *const NotificationLimit).cast(), std::mem::size_of::<NotificationLimit>() as u32) };
 }
