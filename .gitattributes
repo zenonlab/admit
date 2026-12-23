@@ -1,3 +1,4 @@
+* text=auto eol=lf
 .githooks/* text eol=lf
 # Sources read by their own tests (include_str!) are the same bytes on every system: a Windows checkout
 # in CRLF broke a test that split on "\n" (CI red 2026-12-17).
