@@ -63,7 +63,9 @@ waits whole, open ones up to now, torn lines ignored), so time spent waiting for
 against the child. The format is frozen: readers older than this crate parse it. A program that waits for
 room on its own, outside `run` (an arbiter of its own, a command that makes room), declares that wait with
 `admit::waiting(tag)`: `wait` when made, `done` when dropped, through the same single writer, never a line
-appended by the caller.
+appended by the caller. A job started with fewer cores than it could use adds `cores <granted> <asked>` (a caller
+that counts its jobs itself says it with `admit::granted_cores`): a child cut at its limit was slowed by the
+machine, not by its code.
 
 Programs share the count through a ledger (one small file per running job, removed by the next reader
 once its process is gone) and one machine lock held only while deciding (milliseconds).

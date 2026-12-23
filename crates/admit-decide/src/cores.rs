@@ -64,6 +64,19 @@ pub fn nested_cores(inherited: Option<u32>, max: u32) -> Option<u32> {
     inherited.filter(|p| *p >= 1).map(|p| max.max(1).min(p))
 }
 
+/// (granted, asked) when the door gave fewer cores than the job could have used here: `max`, or every usable core of
+/// the machine when it asked more. `None` = a full grant, no cores declared, or a machine nobody could read.
+pub fn short_grant(given: Option<u32>, max: u32, machine: Option<u32>, reserve: u32) -> Option<(u32, u32)> {
+    let asked = max.min(usable_cores(machine?, reserve));
+    given.filter(|g| *g < asked).map(|g| (g, asked))
+}
+
+/// The line of the wait report for a short grant: `cores <granted> <asked>`; `None` = a full grant, nothing to say.
+/// ⚠️ FROZEN format, read by assay (`short_of_cores`); a reader that knows only `wait` and `done` ignores it.
+pub fn cores_line(granted: u32, asked: u32) -> Option<String> {
+    (granted < asked).then(|| format!("cores {granted} {asked}\n"))
+}
+
 /// `"4"` or `"2-8"` (the CLI's `--cores`): (min, max). Zero, a reversed range or text = None.
 pub fn parse_cores(text: &str) -> Option<(u32, u32)> {
     let (a, b) = text.split_once('-').unwrap_or((text, text));
@@ -112,6 +125,20 @@ mod tests {
         assert_eq!(usable_cores(16, 4), 12);
         assert_eq!(usable_cores(4, 9), 1);
         assert_eq!(usable_cores(1, 0), 1);
+    }
+
+    /// Sabotages: a full grant said short, a machine smaller than the wish said short, the reserve forgotten.
+    #[test]
+    fn a_grant_is_short_only_below_what_this_machine_could_give() {
+        assert_eq!(short_grant(Some(1), 7, Some(16), 0), Some((1, 7)));
+        assert_eq!(short_grant(Some(7), 7, Some(16), 0), None, "all it asked");
+        assert_eq!(short_grant(Some(16), 64, Some(16), 0), None, "all the machine has");
+        assert_eq!(short_grant(Some(12), 64, Some(16), 4), None, "all the reserve leaves");
+        assert_eq!(short_grant(Some(11), 64, Some(16), 4), Some((11, 12)));
+        assert_eq!((short_grant(None, 7, Some(16), 0), short_grant(Some(1), 7, None, 0)), (None, None));
+        assert_eq!(cores_line(1, 7).as_deref(), Some("cores 1 7\n"));
+        assert_eq!(cores_line(7, 7), None);
+        assert_eq!(crate::waited_ms("wait a 5\ncores 1 7\ndone a 9\n", 99), 4, "a reader of waits is not disturbed");
     }
 
     #[test]

@@ -384,6 +384,26 @@ fn door() {
     drop(all.child().stdin.take());
     assert!(all.wait().unwrap().success());
     drop(all);
+    // A build given fewer cores than it could use says so in the report its caller named; a full grant says nothing.
+    if usable > 1 {
+        let said = ledger.join("..").join(format!("admit-door-cores-{}", std::process::id()));
+        // SAFETY of the test: the watchdog, the only other thread, never reads the environment.
+        unsafe { std::env::set_var(admit::WAIT_REPORT_VAR, &said) };
+        let mut most = admit::run(&cores("most cores", 1, usable - 1, usable - 1), &me, |c| {
+            child("hold")(c);
+            c.stdin(Stdio::piped());
+        })
+        .expect("a build admitted on an idle door");
+        assert!(!said.exists(), "a full grant is no shortage");
+        let mut few = admit::run(&cores("few cores", 1, 1, 64), &me, child("eat:1")).expect("one core is left");
+        assert_eq!(few.hold().cores(), Some(1));
+        assert!(few.wait().unwrap().success());
+        unsafe { std::env::remove_var(admit::WAIT_REPORT_VAR) };
+        assert_eq!(std::fs::read_to_string(&said).unwrap(), format!("cores 1 {usable}\n"));
+        let _ = std::fs::remove_file(&said);
+        drop(most.child().stdin.take());
+        assert!(most.wait().unwrap().success());
+    }
     // A background job (rank 0) once the build is gone: the whole machine, weighed lowest by the kernel.
     let mut bg = admit::run(&cores("background", 0, 1, usable), &me, child(&format!("cores:{usable}:0:{}", outer_class()))).expect("background admitted on an idle door");
     assert!(bg.wait().unwrap().success(), "the background job was not weighed for rank 0");

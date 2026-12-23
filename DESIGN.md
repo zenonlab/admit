@@ -195,6 +195,10 @@ both, under the same machine lock, in the same ledger line.
   runs for hours, mostly idle) would make every build wait for its end while it may use no processor at all.
   Cores are not memory: guessing low only slows, the kernel weight still orders the work. A caller that keeps
   cores busy declares them.
+- **A short grant is said**: a job started with fewer cores than it could use here (its `max`, or every usable core)
+  writes `cores <granted> <asked>` in the report its caller named (`ADMIT_WAIT_REPORT`), so a bench that cuts it at a
+  limit blames the machine, not the code. A full grant writes nothing. A caller that lowers its own job count before
+  asking (forge, by free memory) says it with `granted_cores`: admit stays the report's only writer.
 - **Refuse only the impossible**: a minimum above the usable cores, named with both numbers.
 - **Nested = the parent's cores**: a request from a process that inherited `ADMIT_CORES` (it runs inside a door job:
   a test that starts builds, forge under WSL started by forge on Windows) gets at most those cores, never waits and
