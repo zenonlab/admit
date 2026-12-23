@@ -214,6 +214,24 @@ fn a_request_that_waits_says_so_in_the_report_its_caller_named() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// 2026-12-23: a lease replaced by its owner stayed in the ledger for hours, its keeper alive because another program
+/// held a copy of its job. The keeper ends with its holder by itself: here nothing but the pipe is closed.
+#[test]
+fn a_lease_keeper_ends_when_its_holder_is_gone() {
+    let piped = std::process::Stdio::piped;
+    let mut keeper = Command::new(env!("CARGO_BIN_EXE_admit")).arg("keep-lease").stdin(piped()).stdout(piped()).spawn().unwrap();
+    let mut out = keeper.stdout.take().unwrap();
+    let (said, ended) = std::sync::mpsc::channel();
+    // The keeper's own output closes when it ends: an event, never a look at its state.
+    std::thread::spawn(move || said.send(std::io::copy(&mut out, &mut std::io::sink())));
+    assert!(ended.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the keeper ended while its holder lives");
+    drop(keeper.stdin.take());
+    let gone = ended.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+    let _ = keeper.kill();
+    let _ = keeper.wait();
+    assert!(gone, "the keeper outlives its holder: its lease would stay in the ledger");
+}
+
 /// 2026-12-17: a fake PC lease whose release failed ended anyway and left 5.5 GB uncounted. A more important
 /// request asks the lease; its release (here: exit 3) fails; the lease says so and STAYS held, the asker waits on.
 #[test]

@@ -418,7 +418,7 @@ fn hold(args: &[String]) -> ExitCode {
     let HoldArgs { name, mb, release, .. } = &a;
     let (mut child, hold) = match admit::run(&req, &me, |c| {
         c.arg("keep-lease");
-        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+        c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
     }) {
         Ok(j) => j.into_parts(),
         Err(e) => {
@@ -498,22 +498,13 @@ fn lease_request(a: &HoldArgs) -> admit::Request<'_> {
     admit::Request { name: &a.name, max_mb: a.mb, priority: a.priority, yields: true, idle_stop: a.idle_stop, lease: true, ..Default::default() }
 }
 
-/// The keeper does nothing. Windows: it dies with its `admit hold` (the job closes with its last handle,
-/// KILL_ON_JOB_CLOSE). Unix: it ends when its parent is gone (re-parented), so a killed `admit hold` never leaves a
-/// lease held forever.
+/// The keeper does nothing but read its standard input, the pipe its `admit hold` keeps open: the kernel closes that
+/// pipe when the holder ends, whatever ended it, and the lease goes with it. No clock, the same on the three systems.
+/// 🛑 Never left to the job object alone: another program may hold a copy of the job (the sentinel keeps one alive), and
+/// on 2026-12-23 a replaced lease of 3.8 GB was still in the ledger four hours after its holder had gone.
 fn keep_lease() -> ExitCode {
-    #[cfg(unix)]
-    {
-        let parent = std::os::unix::process::parent_id();
-        while std::os::unix::process::parent_id() == parent {
-            std::thread::sleep(WATCH_EVERY);
-        }
-        ExitCode::SUCCESS
-    }
-    #[cfg(windows)]
-    loop {
-        std::thread::park();
-    }
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    ExitCode::SUCCESS
 }
 
 fn usage_hold(why: &str) -> ExitCode {
