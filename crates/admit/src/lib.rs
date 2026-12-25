@@ -514,7 +514,7 @@ fn refused(mut r: admit_decide::Refusal) -> Error {
     Error::Refused(r)
 }
 
-/// How often a request waiting for memory held OUTSIDE the door reads the machine again.
+/// How often a request waiting for memory (never for cores) reads the machine again, whoever holds it.
 /// DECLARED time (indecidable, never a guess): no OS tells "N MB came back". Windows' memory resource
 /// notifications fire at the system's own fixed thresholds, Linux PSI triggers on pressure RISING, macOS'
 /// memory pressure source on levels: none on an amount freed by a program that keeps running (a browser closing
@@ -778,10 +778,10 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 }
                 drop(lock);
                 report.waiting();
-                // Any end re-decides (the kernel wakes us): an asked job, any other that freed room, or a ledger
-                // change (a claim gone: the more important request started or gave up). Held OUTSIDE the door:
-                // also re-decided every OUTSIDE_RECHECK (see there: no kernel says "N MB came back").
-                let mut recheck = outside.then_some(OUTSIDE_RECHECK);
+                // Any end re-decides (the kernel wakes us): a job's, or a ledger change (a claim gone). 🛑 And EVERY wait
+                // for memory re-decides every OUTSIDE_RECHECK: what a job gave back reaches « memory left » seconds
+                // AFTER its end, and no kernel says so. 2026-12-25: read once at the end, a VM waited 60 s for free room.
+                let mut recheck = Some(OUTSIDE_RECHECK);
                 // An idle job not yet decided, or the next report: woken then too (declared, DESIGN.md section 12).
                 let mut also = |d: std::time::Duration| recheck = Some(recheck.map_or(d, |r| r.min(d)));
                 also(std::time::Duration::from_millis(admit_decide::until_limit_ms(settings.wait_limit_s, began.elapsed().as_millis())));
