@@ -47,19 +47,21 @@ fn memory_that_comes_back_without_a_word_is_seen_while_a_job_runs() {
     let base = std::env::temp_dir().join(format!("admit-back-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    if admit::memory_left_mb().is_none_or(|l| l < 2000) {
-        eprintln!("NOT MEASURED: less than 2000 MB left on this machine");
+    if admit::memory_left_mb().is_none_or(|l| l < 2500) {
+        eprintln!("NOT MEASURED: less than 2500 MB left on this machine");
         return;
     }
     let me = me();
     let appears = |p: &Path| (0..500).any(|_| p.exists() || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
-    // Outside the door: 500 MB. In the door: a job holding 400 MB, so its end COULD make the room (not backfill).
+    // Outside the door: 1000 MB. In the door: a job holding 400 MB, so its end COULD make the room (not backfill).
     let (out_mark, in_mark) = (base.join("out"), base.join("in"));
     std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
-    let mut outside = Command::new(&me).args(&role_args(&me)[1..]).env(ROLE, format!("hold:500:{}", out_mark.display())).spawn().unwrap();
+    let mut outside = Command::new(&me).args(&role_args(&me)[1..]).env(ROLE, format!("hold:1000:{}", out_mark.display())).spawn().unwrap();
     let mut inside = admit(&base).args(["run", "--name", "holder", "--max", "500", "--"]).args(role_args(&me)).env(ROLE, format!("hold:400:{}", in_mark.display())).spawn().unwrap();
     assert!(appears(&out_mark) && appears(&in_mark), "the two holders did not start");
-    // 250 MB short now, 250 MB to spare once the outside program is gone.
+    // 250 MB short now; once the outside program is gone, room to spare even where no kernel ceiling says what the
+    // holder took (an account without scopes): its whole 500 MB are then still counted (CI Linux, 2026-12-25: 500 MB
+    // given back were eaten by that count, the wait was right and the test wrong).
     let floor = admit::memory_left_mb().unwrap() + 250;
     std::fs::write(base.join("machine.conf"), format!("floor-mb {floor}\n")).unwrap();
     let mut w = admit(&base).args(["run", "--name", "waits", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, "exit:0").stderr(Stdio::piped()).spawn().unwrap();
@@ -73,13 +75,16 @@ fn memory_that_comes_back_without_a_word_is_seen_while_a_job_runs() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let ended = w.try_wait().unwrap();
+    let left = admit::memory_left_mb();
     let still = inside.try_wait().unwrap().is_none();
     for c in [&mut w, &mut inside] {
         let _ = c.kill();
         let _ = c.wait();
     }
+    let mut said = String::new();
+    let _ = std::io::Read::read_to_string(&mut w.stderr.take().unwrap(), &mut said);
     assert!(waited, "the request never waited: nothing proven");
     assert!(still, "the holder ended: its end woke the request, nothing proven");
-    assert_eq!(ended.and_then(|s| s.code()), Some(0), "still waiting {limit:?} after the memory came back");
+    assert_eq!(ended.and_then(|s| s.code()), Some(0), "still waiting {limit:?} after the memory came back: {left:?} MB left, floor {floor}; the request said: {said}");
     let _ = std::fs::remove_dir_all(&base);
 }
