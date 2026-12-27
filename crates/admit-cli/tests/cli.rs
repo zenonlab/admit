@@ -247,11 +247,16 @@ fn every_admit_program_carries_the_same_build_mark_in_its_file() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn an_older_admit_left_running_is_named_by_status() {
-    let base = std::env::temp_dir().join(format!("admit-older-{}", std::process::id()));
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("admit-older-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
     let old = base.join(format!("admit-sentinel{}", std::env::consts::EXE_SUFFIX));
+    // Unix: a second NAME of this binary, never a copy. A file just written cannot be started while any test beside this
+    // one is between its fork and its exec (it still holds the writing handle): "Text file busy", CI of 2026-12-27.
+    #[cfg(unix)]
+    std::fs::hard_link(me(), &old).unwrap();
+    #[cfg(windows)]
     std::fs::copy(me(), &old).unwrap();
     let mark = base.join("up");
     let mut left = Command::new(&old).args(&role_args(&old)[1..]).env(ROLE, format!("yield:{}", mark.display())).stdout(Stdio::null()).spawn().unwrap();
