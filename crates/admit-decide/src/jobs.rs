@@ -66,6 +66,13 @@ pub fn service_of(cgroup: &str, root: bool) -> Option<&str> {
     (unit.ends_with(".service") && !unit.starts_with("user@") && users != root).then_some(unit)
 }
 
+/// A unit's name written as the value of a `--property=` naming units (`BindsTo`, `After`): systemd reads such a value
+/// as WORDS and takes one level of `\` away. A desktop's autostart service is named `app-first\x2dstart@autostart.service`:
+/// written as it is, « Unit app-firstx2dstart@autostart.service not found », and no job started from it (2026-12-27).
+pub fn unit_in_property(name: &str) -> String {
+    name.replace('\\', "\\\\")
+}
+
 /// What a signal is sent to: `pid` alone, or the group it leads (`group`, a negative number, kill(2)). `None` = refused.
 /// 🛑 0 is the caller's OWN group and -1 EVERY process of the machine: neither is ever a target, nor process 1, nor a
 /// number too big for a pid, which would turn negative (2026-12-23: a whole server ended by `kill(-1)`).
@@ -142,6 +149,12 @@ mod tests {
         assert_eq!(service_of(system, false), None);
         // Old hierarchies listed first are skipped, the unified line is the one systemd owns.
         assert_eq!(service_of("1:name=systemd:/x.service\n0::/system.slice/a.service\n", true), Some("a.service"));
+    }
+
+    #[test]
+    fn a_unit_name_with_an_escape_keeps_it_through_systemd_s_reading() {
+        assert_eq!(unit_in_property("a.service"), "a.service");
+        assert_eq!(unit_in_property(r"app-first\x2dstart@autostart.service"), r"app-first\\x2dstart@autostart.service");
     }
 
     #[test]

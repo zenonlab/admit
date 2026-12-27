@@ -435,7 +435,8 @@ fn stopping_the_service_stops_the_job_it_started() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
-    let (unit, mark) = (format!("admit-service-{}", std::process::id()), base.join("started"));
+    let (unit, mark) = (format!(r"admit-service\x2d{}", std::process::id()), base.join("started"));
+    // The name carries an escape, like every service a desktop makes of an autostart entry (2026-12-27).
     let env = |k: &str, v: String| format!("--setenv={k}={v}");
     let started = Command::new("systemd-run")
         .args(["--quiet", "--collect", &format!("--unit={unit}")])

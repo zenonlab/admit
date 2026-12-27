@@ -433,7 +433,7 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             c.arg(format!("--property=CPUWeight={}", admit_decide::cores::linux_cpu_weight(req.priority)));
             // Stopping the service this runs in stops the job too (Windows: the job object dies with its holder).
             let mine = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-            if let Some(service) = admit_decide::service_of(&mine, root) {
+            if let Some(service) = admit_decide::service_of(&mine, root).map(admit_decide::unit_in_property) {
                 c.arg(format!("--property=BindsTo={service}")).arg(format!("--property=After={service}"));
             }
             c.arg("--").arg(program);
