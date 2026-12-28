@@ -16,6 +16,19 @@ pub fn guest_memory(text: &str) -> Option<(u64, u64)> {
     Some((number("MemTotal:")? / 1024, number("nr_free_pages ")? / 256))
 }
 
+/// Is `distro` up, from the answer of `wsl.exe --list --running --quiet` (one name a line, UTF-16 read as bytes, or a
+/// sentence when none is up)? 🛑 Asked before ANY question to a distribution: `wsl.exe -d <distro>` STARTS a stopped one.
+/// Paid on 2026-12-28: a WSL shut down to make room was woken by the very request it made room for, 1.2 GB lost.
+pub fn is_up(running: &[u8], distro: &str) -> bool {
+    let text: Vec<u8> = running.iter().copied().filter(|b| *b != 0).collect();
+    String::from_utf8_lossy(&text).lines().any(|l| l.trim().eq_ignore_ascii_case(distro))
+}
+
+/// The words that ask `distro` to run `program` as root, and nothing at all when it is not up: naming it starts it.
+pub fn question<'a>(running: &[u8], distro: &'a str, program: &[&'a str]) -> Option<Vec<&'a str>> {
+    is_up(running, distro).then(|| [&["-d", distro, "-u", "root", "-e"], program].concat())
+}
+
 /// « Memory left » for a job that runs inside WSL: `left`, plus what the WSL machine holds (`host_mb`, its commit on
 /// Windows) beyond what its Linux uses. ⚠️ Three bounds, each the safe direction: never more than Linux says is free,
 /// never more than the job asks, never more than HALF the floor (a wrong reading then still leaves the other half).
@@ -100,6 +113,24 @@ mod tests {
         assert_eq!(guest_memory(t), Some((11965, 7978)));
         for bad in ["", "MemTotal: 12252204 kB\n", "nr_free_pages 5\n", "MemTotal: x kB\nnr_free_pages 5\n"] {
             assert_eq!(guest_memory(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_distribution_is_never_named() {
+        assert_eq!(question(b"other\n", "archlinux", &["head"]), None);
+        let asked = question(b"archlinux\n", "archlinux", &["head", "-v"]);
+        assert_eq!(asked, Some(vec!["-d", "archlinux", "-u", "root", "-e", "head", "-v"]));
+    }
+
+    #[test]
+    fn only_a_distribution_named_whole_on_a_line_is_up() {
+        let utf16 = |t: &str| t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        assert!(is_up(&utf16("Ubuntu\r\narchlinux\r\n"), "archlinux"));
+        assert!(is_up(b"archlinux\n", "ArchLinux"), "WSL answers in UTF-8 when asked, and ignores the case of a name");
+        assert!(is_up(&utf16("\u{5f20}\r\narchlinux\r\n"), "archlinux"), "a neighbour's name in another script hides nobody");
+        for down in ["", "Ubuntu\r\n", "archlinux-trial\r\n", "There are no running distributions.\r\n"] {
+            assert!(!is_up(&utf16(down), "archlinux"), "{down:?}");
         }
     }
 

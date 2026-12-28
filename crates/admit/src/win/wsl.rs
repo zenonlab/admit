@@ -25,11 +25,18 @@ pub fn raise_unit(distro: &str, unit: &str, to_mb: u64) -> Option<bool> {
     admit_decide::guest::unit_limited_to(unit, &wsl_head(distro, &files), to_mb)
 }
 
-/// One program run as root in `distro`, its whole output; nothing after 5 s (declared above).
+/// One program run as root in `distro`, its whole output; nothing when it is not up: a stopped Linux holds no unit, and
+/// the question itself would start it (`admit_decide::guest::question`).
 fn wsl_text(distro: &str, args: &[&str]) -> String {
+    let running = wsl_answer(&["--list", "--running", "--quiet"]);
+    let asked = admit_decide::guest::question(&running, distro, args).map(|q| wsl_answer(&q)).unwrap_or_default();
+    String::from_utf8_lossy(&asked).into_owned()
+}
+
+/// What `wsl.exe <args>` writes; nothing after 5 s (declared above).
+fn wsl_answer(args: &[&str]) -> Vec<u8> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Ok(mut child) = Command::new("wsl.exe")
-        .args(["-d", distro, "-u", "root", "-e"])
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -37,13 +44,13 @@ fn wsl_text(distro: &str, args: &[&str]) -> String {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     else {
-        return String::new();
+        return Vec::new();
     };
-    let Some(mut out) = child.stdout.take() else { return String::new() };
+    let Some(mut out) = child.stdout.take() else { return Vec::new() };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = io::Read::read_to_string(&mut out, &mut s);
+        let mut s = Vec::new();
+        let _ = io::Read::read_to_end(&mut out, &mut s);
         let _ = tx.send(s);
     });
     let text = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
@@ -51,7 +58,7 @@ fn wsl_text(distro: &str, args: &[&str]) -> String {
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return String::new();
+            return Vec::new();
         }
     };
     // A missing file makes head exit non-zero while the others are printed: the blocks decide, not the code.
