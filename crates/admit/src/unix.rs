@@ -246,10 +246,10 @@ fn parent_of(pid: u32) -> Option<u32> {
     t[t.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
 }
 
-/// What a ledger job holds: its cgroup's `memory.current` when it runs in an admit scope; otherwise unknown
-/// (its whole ceiling counted).
+/// What a ledger job holds (`admit_decide::grow::held_mb`) when it runs in an admit scope; otherwise unknown (its
+/// whole ceiling counted).
 pub fn job_used_mb(pid: u32, _key: Option<&str>) -> Option<u64> {
-    scope_mb(pid, "memory.current")
+    admit_decide::grow::held_mb(&scope_text(pid, "memory.current")?, &scope_text(pid, "memory.stat")?)
 }
 
 /// What presses on its ceiling (`admit_decide::grow::pressing_mb`).
@@ -393,7 +393,9 @@ impl Kernel {
 
     /// Raises the scope's `MemoryMax` through the manager that made it (never the cgroup file behind its back: systemd
     /// would write its own value again), then READS it: the kernel's value is the answer, `None` = unreadable.
-    pub fn raise(&self, pid: u32, key: &str, _unit: Option<(&str, &str)>, _from_mb: u64, to_mb: u64) -> Option<bool> {
+    /// The scope's limit moves by what the ceiling gained: it may also carry file pages (`Request::file_mb`).
+    pub fn raise(&self, pid: u32, key: &str, _unit: Option<(&str, &str)>, from_mb: u64, to_mb: u64) -> Option<bool> {
+        let to_mb = scope_mb(pid, "memory.max")?.saturating_add(to_mb.saturating_sub(from_mb));
         let mut c = Command::new("systemctl");
         // SAFETY: a plain value.
         if unsafe { geteuid() } != 0 {
@@ -442,7 +444,7 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             // systemd's own default, written: the keeper names the scope's folder.
             let slice = if root { "system.slice" } else { "app.slice" };
             c.args(["--scope", "--quiet", "--collect"]).arg(format!("--unit={unit}")).arg(format!("--slice={slice}"));
-            c.arg(format!("--property=MemoryMax={}M", req.max_mb)).arg("--property=MemorySwapMax=0");
+            c.arg(format!("--property=MemoryMax={}M", req.max_mb.saturating_add(req.file_mb))).arg("--property=MemorySwapMax=0");
             // The rank's kernel weight (DESIGN.md section 10): the human's work gets the cores first. ⚠️ NEVER a
             // CPUQuota: a capped job is slower even on an idle machine.
             c.arg(format!("--property=CPUWeight={}", admit_decide::cores::linux_cpu_weight(req.priority)));

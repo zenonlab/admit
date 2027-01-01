@@ -75,6 +75,12 @@ Attacks measured on a real Windows desktop (2026-12-09), each one a test:
   it: a job written meanwhile is never narrowed). One number per box is all the kernel offers: until the job ends,
   the programs beside it could use what it leaves free of its ceiling; the box's warning then has the room split again.
 
+Pages of a file on a disk (2027-01-01). Attack: an AI model of 17 GB mapped from its file, in a job whose ceiling was 9:
+the kernel charges those pages to the job, drops them at the ceiling and reads them again, for each word, with memory
+free beside it. Answer: the caller says them (`Request::file_mb`), the scope's limit carries them on top of the ceiling,
+and nobody reserves them, since the kernel takes them back alone; a job's use is counted without them
+(`grow::held_mb`; a RAM disk stays counted). Tests: `file_pages`, `pages_of_a_file_on_a_disk_are_not_held_but_a_ram_disk_is`.
+
 ## 4. The sentinel (the one exception to "no daemon")
 admit stays a library compiled into programs. A freeze cannot be prevented without someone holding the boxes,
 so ONE sentinel per machine:

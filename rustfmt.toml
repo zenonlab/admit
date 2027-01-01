@@ -1,0 +1,2 @@
+# This code keeps its own line width: a formatter run by mistake rewrote 36 files (2027-01-01).
+disable_all_formatting = true

@@ -38,6 +38,10 @@ than RAM + swap, or the memory cannot be read (`admit_decide::next`).
 `beside_mb` is memory the job takes OUTSIDE its processes (files it writes to a RAM disk, whose driver holds
 that memory beyond the job's kernel ceiling): counted whole in the addition and the ledger while it runs.
 
+`file_mb` is what the job reads from files it maps (an AI model bigger than the memory it asks): the kernel drops those
+pages by itself, so they are neither reserved nor counted as held. Linux charges them to the job's scope, whose limit
+becomes `max_mb` + `file_mb`; Windows and macOS never charge them.
+
 `wsl_unit: Some("<distro>/<unit>")` (Windows) names the systemd unit of a WSL distribution where the job's real
 work runs (a VM started through `wsl.exe`, inside `systemd-run --scope --unit=<u>`, named `<u>.scope`: what `wsl.exe` starts
 lives outside every unit otherwise): its use is that unit's cgroup `memory.current`, read at each decision,

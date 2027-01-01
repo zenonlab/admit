@@ -210,6 +210,8 @@ fn run(a: &Args) -> ExitCode {
         idle_stop: a.idle_stop,
         needs: &needs,
         lease: false,
+        // Only a library caller reads files bigger than what it asks.
+        file_mb: 0,
     };
     loop {
         let job = admit::run(&req, &a.program, |c| {

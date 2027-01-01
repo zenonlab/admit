@@ -55,6 +55,16 @@ pub fn raised(answer: Option<bool>) -> (bool, bool) {
     (answer == Some(true), answer == Some(false))
 }
 
+/// What a Linux job holds that nobody else can take, in MB: `memory.current` minus the pages of files on a disk (`file`
+/// of `memory.stat`, less `shmem`: a RAM disk gives nothing back). The kernel already counts those pages as available
+/// memory, so a job that holds them may still take as much beside them.
+pub fn held_mb(current: &str, stat: &str) -> Option<u64> {
+    let of = |key: &str| stat.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))?.trim().parse::<u64>().ok();
+    let bytes: u64 = current.trim().parse().ok()?;
+    let given_back = of("file")?.saturating_sub(of("shmem")?);
+    Some(bytes.saturating_sub(given_back).div_ceil(1024 * 1024))
+}
+
 /// What presses on a Linux job's ceiling: `memory.current` minus the file pages the kernel drops by itself
 /// (`inactive_file` of `memory.stat`), in MB. A build that read many files is not short of memory.
 pub fn pressing_mb(current: &str, stat: &str) -> Option<u64> {
@@ -69,6 +79,14 @@ mod tests {
 
     fn held(max_mb: u64, used_mb: Option<u64>) -> Held {
         Held { name: "x".into(), max_mb, used_mb }
+    }
+
+    #[test]
+    fn pages_of_a_file_on_a_disk_are_not_held_but_a_ram_disk_is() {
+        let stat = "anon 1\nfile 3145728\nfile_mapped 7\nshmem 1048576\n";
+        assert_eq!(held_mb("5242880\n", stat), Some(3), "5 MB, of which 2 the kernel gives back");
+        assert_eq!(held_mb("5242880\n", "file 3145728\n"), None, "unreadable: its whole ceiling is counted");
+        assert_eq!(held_mb("1\n", stat), Some(0));
     }
 
     #[test]

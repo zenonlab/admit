@@ -1,4 +1,4 @@
 file-size crates/admit-decide/src/lib.rs ceiling 1717 split pending, BACKLOG.md line "split every code file above 800 lines"
-file-size crates/admit/src/lib.rs ceiling 1062 split pending, BACKLOG.md line "split every code file above 800 lines"
+file-size crates/admit/src/lib.rs ceiling 1001 split pending, BACKLOG.md line "split every code file above 800 lines"
 file-size crates/admit/src/win.rs ceiling 1016 split pending, BACKLOG.md line "split every code file above 800 lines"
 copied-code . ceiling 46 copies already there when the gate was laid (2026-12-30): each one extracted lowers it
