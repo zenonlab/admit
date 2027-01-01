@@ -161,7 +161,7 @@ fn run(a: &Args) -> ExitCode {
         match admit::settings() {
             Ok(s) => s.learn_first_mb,
             Err(e) => {
-                eprintln!("{e}");
+                admit::err(format_args!("{e}"));
                 return ExitCode::from(REFUSED);
             }
         }
@@ -189,8 +189,8 @@ fn run(a: &Args) -> ExitCode {
     let started = std::time::Instant::now();
     if a.learn {
         match known {
-            Some(k) => eprintln!("admit: {}: ceiling {max_mb} MB (learned peak {k} MB)", a.name),
-            None => eprintln!("admit: {}: ceiling {max_mb} MB (first run, learn-first-mb)", a.name),
+            Some(k) => admit::err(format_args!("admit: {}: ceiling {max_mb} MB (learned peak {k} MB)", a.name)),
+            None => admit::err(format_args!("admit: {}: ceiling {max_mb} MB (first run, learn-first-mb)", a.name)),
         }
     }
     let cores_vars: Vec<&str> = a.cores_vars.iter().map(String::as_str).collect();
@@ -220,11 +220,11 @@ fn run(a: &Args) -> ExitCode {
         let (mut child, hold) = match job {
             Ok(j) => j.into_parts(),
             Err(admit::Error::Refused(r)) => {
-                eprintln!("admit: REFUSED by the memory door: {r}");
+                admit::err(format_args!("admit: REFUSED by the memory door: {r}"));
                 return ExitCode::from(REFUSED);
             }
             Err(e) => {
-                eprintln!("{e}");
+                admit::err(format_args!("{e}"));
                 return ExitCode::from(REFUSED);
             }
         };
@@ -255,7 +255,7 @@ fn run(a: &Args) -> ExitCode {
                 admit::decide::ended(&name, s.code(), signal)
             });
             if let Some(said) = said {
-                eprintln!("{said}");
+                admit::err(format_args!("{said}"));
             }
             let _ = tx.send(Some(code));
             child
@@ -278,7 +278,7 @@ fn run(a: &Args) -> ExitCode {
                         if learned != known {
                             if let Some(l) = learned {
                                 if let Err(e) = admit::write_learned(&a.name, l) {
-                                    eprintln!("admit: {}: measured {l} MB, not kept: {e}", a.name);
+                                    admit::err(format_args!("admit: {}: measured {l} MB, not kept: {e}", a.name));
                                 }
                             }
                         }
@@ -286,12 +286,12 @@ fn run(a: &Args) -> ExitCode {
                         let grown = admit::decide::learned_ceiling(learned, first_mb, cap);
                         if code != 0 && hit && a.again && again < AGAIN_MAX && grown > max_mb {
                             again += 1;
-                            eprintln!("admit: {} failed AT its {max_mb} MB ceiling: started again with {grown} MB ({again}/{AGAIN_MAX})", a.name);
+                            admit::err(format_args!("admit: {} failed AT its {max_mb} MB ceiling: started again with {grown} MB ({again}/{AGAIN_MAX})", a.name));
                             known = learned;
                             continue 'start;
                         }
                         if code != 0 && hit {
-                            eprintln!("admit: {} failed AT its {max_mb} MB ceiling: the next run asks {grown} MB", a.name);
+                            admit::err(format_args!("admit: {} failed AT its {max_mb} MB ceiling: the next run asks {grown} MB", a.name));
                         }
                     }
                     return ExitCode::from(u8::try_from(code).unwrap_or(1));
@@ -302,7 +302,7 @@ fn run(a: &Args) -> ExitCode {
                         look(&hold, &mut peak, &mut hit);
                         // Its size was measured, never declared: near its ceiling it takes the room nobody holds.
                         if let Some(mb) = hold.grow(cap) {
-                            eprintln!("admit: {}: ceiling raised to {mb} MB while it runs (free memory)", a.name);
+                            admit::err(format_args!("admit: {}: ceiling raised to {mb} MB while it runs (free memory)", a.name));
                         }
                     }
                 }
@@ -310,12 +310,12 @@ fn run(a: &Args) -> ExitCode {
             if let Some(who) = hold.asked_to_yield() {
                 if !admit::decide::restarts_when_asked(a.yields, a.idle_stop) {
                     // Its owner starts it again when needed: admit never restarts a stopped job on its own.
-                    eprintln!("admit: STOPPED: {who} waits for the memory {} held (idle, or held past hold-limit-s); start it again when needed", a.name);
+                    admit::err(format_args!("admit: STOPPED: {who} waits for the memory {} held (idle, or held past hold-limit-s); start it again when needed", a.name));
                     drop(hold);
                     let _ = waiter.join();
                     return ExitCode::from(IDLE_STOPPED);
                 }
-                eprintln!("admit: GAVE WAY: {who} matters more and waits for the memory {} holds; it starts again once there is room", a.name);
+                admit::err(format_args!("admit: GAVE WAY: {who} matters more and waits for the memory {} holds; it starts again once there is room", a.name));
                 // The hold dropped ends the whole job; the waiter then returns.
                 drop(hold);
                 let _ = waiter.join();
@@ -330,24 +330,24 @@ fn status() -> ExitCode {
     let s = match admit::settings() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{e}");
+            admit::err(format_args!("{e}"));
             return ExitCode::from(USAGE);
         }
     };
     let left = admit::memory_left_mb().map_or("unreadable".into(), |m| format!("{m} MB"));
-    println!("memory left {left}, floor {} MB (machine file {})", s.floor_mb, admit::settings_path().display());
+    admit::out(format_args!("memory left {left}, floor {} MB (machine file {})", s.floor_mb, admit::settings_path().display()));
     for h in admit::holders(&s) {
-        println!("  {} ceiling {} MB, may still take {} MB", h.name, h.max_mb, h.may_grow_mb());
+        admit::out(format_args!("  {} ceiling {} MB, may still take {} MB", h.name, h.max_mb, h.may_grow_mb()));
     }
     let cores = admit::machine_cores();
     let usable = cores.map_or("unreadable".into(), |c| admit::decide::cores::usable_cores(c, s.reserve_cores).to_string());
-    println!("cores: {usable} usable of {} (reserve-cores {})", cores.map_or("?".into(), |c| c.to_string()), s.reserve_cores);
+    admit::out(format_args!("cores: {usable} usable of {} (reserve-cores {})", cores.map_or("?".into(), |c| c.to_string()), s.reserve_cores));
     for j in admit::running() {
         let c = j.cores.map_or("undeclared (counted as none)".to_string(), |c| c.to_string());
-        println!("  {} (pid {}, priority {}) cores {c}", j.name, j.pid, j.priority);
+        admit::out(format_args!("  {} (pid {}, priority {}) cores {c}", j.name, j.pid, j.priority));
     }
     for old in mark::older_running() {
-        println!("{old}");
+        admit::out(format_args!("{old}"));
     }
     ExitCode::SUCCESS
 }
@@ -366,7 +366,7 @@ fn jobs(args: &[String]) -> ExitCode {
     };
     for j in admit::running().into_iter().filter(|j| admit::decide::listed_as_work(j.priority, below, j.lease)) {
         let age = j.age_s.map_or("-".to_string(), |a| a.to_string());
-        println!("{}\t{}\t{}\t{age}\t{}", j.pid, j.priority, if j.yields { 'y' } else { 'n' }, j.name);
+        admit::out(format_args!("{}\t{}\t{}\t{age}\t{}", j.pid, j.priority, if j.yields { 'y' } else { 'n' }, j.name));
     }
     ExitCode::SUCCESS
 }
@@ -378,7 +378,7 @@ fn main() -> ExitCode {
         Some("run") => match parse(&args[1..]) {
             Ok(a) => run(&a),
             Err(e) => {
-                eprintln!("admit: {e}");
+                admit::err(format_args!("admit: {e}"));
                 ExitCode::from(USAGE)
             }
         },
@@ -389,7 +389,7 @@ fn main() -> ExitCode {
         Some("sentinel") => sentinel::main(&args[1..]),
         Some("jobs") => jobs(&args[1..]),
         _ => {
-            eprintln!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...] -- <program> [args...] [--stops-when-idle] [--needs NAME]...\n       admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]");
+            admit::err(format_args!("usage: admit run [--name N] (--max MB | --learn [--max CAP] [--again-at-ceiling]) [--min MB] [--beside MB] [--priority P] [--yields] [--no-wait] [--no-window] [--wsl-unit <distro>/<unit>] [--cores N|MIN-MAX [--cores-var NAME]...] -- <program> [args...] [--stops-when-idle] [--needs NAME]...\n       admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]\n       admit status\n       admit jobs [--below P]\n       admit sentinel [--plan]"));
             ExitCode::from(USAGE)
         }
     }
@@ -414,23 +414,23 @@ fn hold(args: &[String]) -> ExitCode {
     }) {
         Ok(j) => j.into_parts(),
         Err(e) => {
-            eprintln!("admit: lease {name} not registered: {e}");
+            admit::err(format_args!("admit: lease {name} not registered: {e}"));
             return ExitCode::from(REFUSED);
         }
     };
-    eprintln!("admit: lease {name} holds {mb} MB");
+    admit::err(format_args!("admit: lease {name} holds {mb} MB"));
     loop {
         // Set BEFORE the look: an ask written in between still wakes the wait below.
         let wake = admit::LedgerWake::new();
         if let Ok(Some(_)) = child.try_wait() {
-            eprintln!("admit: lease {name}: its keeper ended, lease gone");
+            admit::err(format_args!("admit: lease {name}: its keeper ended, lease gone"));
             return ExitCode::from(1);
         }
         if let Some(who) = hold.asked_to_yield() {
-            eprintln!("admit: lease {name}: {who} needs its {mb} MB, releasing");
+            admit::err(format_args!("admit: lease {name}: {who} needs its {mb} MB, releasing"));
             let code = std::process::Command::new(&release[0]).args(&release[1..]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(127);
             if code != 0 {
-                eprintln!("admit: lease {name}: release command ended {code}: the lease stays held");
+                admit::err(format_args!("admit: lease {name}: release command ended {code}: the lease stays held"));
                 hold.decline_ask();
                 continue;
             }
@@ -499,12 +499,12 @@ fn keep_lease() -> ExitCode {
 }
 
 fn usage_hold(why: &str) -> ExitCode {
-    eprintln!("admit hold: {why}\nusage: admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]");
+    admit::err(format_args!("admit hold: {why}\nusage: admit hold --name N --mb MB [--priority P] [--stops-when-idle] -- <release command> [args...]"));
     ExitCode::from(USAGE)
 }
 
 fn bad_jobs() -> ExitCode {
-    eprintln!("usage: admit jobs [--below P]");
+    admit::err(format_args!("usage: admit jobs [--below P]"));
     ExitCode::from(USAGE)
 }
 

@@ -119,7 +119,7 @@ pub fn supervise(exe: &Path, args: &[String], probe: &str) -> u8 {
         let mut child = match Command::new(exe).args(args).arg("--held-by").arg(std::process::id().to_string()).spawn() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("admit: {} does not start: {e}", exe.display());
+                crate::err(format_args!("admit: {} does not start: {e}", exe.display()));
                 let asked = Instant::now();
                 let _ = os::wait_any_exit(&[], folder.as_ref(), Some(REPROVE));
                 deaths = deaths_after_no_start(deaths, asked.elapsed());
@@ -148,22 +148,22 @@ pub fn supervise(exe: &Path, args: &[String], probe: &str) -> u8 {
             match step(ended, fresh, busy, deaths) {
                 Step::Done => return 0,
                 Step::GiveUp => {
-                    eprintln!("admit: {} ended {deaths} times in a row (code {ended:?})", exe.display());
+                    crate::err(format_args!("admit: {} ended {deaths} times in a row (code {ended:?})", exe.display()));
                     return ended.flatten().and_then(|c| u8::try_from(c).ok()).filter(|c| *c != 0).unwrap_or(1);
                 }
                 Step::Restart => {
-                    eprintln!("admit: {} ended (code {ended:?}), started again", exe.display());
+                    crate::err(format_args!("admit: {} ended (code {ended:?}), started again", exe.display()));
                     continue 'start;
                 }
                 Step::Replace if proven(exe, args, probe) => {
-                    eprintln!("admit: {} was replaced: its new file takes over", exe.display());
+                    crate::err(format_args!("admit: {} was replaced: its new file takes over", exe.display()));
                     end(&mut child);
                     deaths = 0;
                     continue 'start;
                 }
                 Step::Replace => {
                     tried.1 += 1;
-                    eprintln!("admit: the new {} does not pass its proof ({} of {PROOFS}): the running one stays", exe.display(), tried.1);
+                    crate::err(format_args!("admit: the new {} does not pass its proof ({} of {PROOFS}): the running one stays", exe.display(), tried.1));
                     if tried.1 < PROOFS {
                         most = REPROVE;
                     }

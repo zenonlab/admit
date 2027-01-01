@@ -57,15 +57,8 @@ pub fn memory_left_mb() -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let t = fs::read_to_string("/proc/meminfo").ok()?;
-        let kb = |k: &str| t.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok());
-        let avail = kb("MemAvailable:")? / MB_KB;
-        // Strict overcommit (mode 2): the commit limit is a wall too, the lower decides.
         let strict = fs::read_to_string("/proc/sys/vm/overcommit_memory").map(|m| m.trim() == "2").unwrap_or(false);
-        match (strict, kb("CommitLimit:"), kb("Committed_AS:")) {
-            (true, Some(l), Some(c)) => Some(avail.min(l.saturating_sub(c) / MB_KB)),
-            _ => Some(avail),
-        }
+        admit_decide::meminfo::left_mb(&fs::read_to_string("/proc/meminfo").ok()?, strict)
     }
 }
 

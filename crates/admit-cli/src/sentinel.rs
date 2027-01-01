@@ -90,7 +90,7 @@ fn first_seen<T>(mut look: impl FnMut() -> Option<T>, mut pause: impl FnMut()) -
 pub fn main(args: &[String]) -> ExitCode {
     let held_by = match mode(args) {
         None => {
-            eprintln!("usage: admit sentinel [--plan]");
+            admit::err(format_args!("usage: admit sentinel [--plan]"));
             return ExitCode::from(2);
         }
         Some(Mode::Supervise) => {
@@ -99,7 +99,7 @@ pub fn main(args: &[String]) -> ExitCode {
             return match admit::own_exe() {
                 Ok(exe) => ExitCode::from(admit::supervise(&exe, &words, "--plan")),
                 Err(e) => {
-                    eprintln!("admit sentinel: its own file: {e}");
+                    admit::err(format_args!("admit sentinel: its own file: {e}"));
                     ExitCode::from(1)
                 }
             };
@@ -116,11 +116,11 @@ pub fn main(args: &[String]) -> ExitCode {
     let p = match decide() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("admit sentinel: {e}");
+            admit::err(format_args!("admit sentinel: {e}"));
             return ExitCode::from(4);
         }
     };
-    println!("{}", describe(&p));
+    admit::out(format_args!("{}", describe(&p)));
     match held_by {
         None => ExitCode::SUCCESS,
         Some(parent) => hold(&p, parent),
@@ -134,7 +134,7 @@ fn relieve(p: &Plan) {
     let floor = admit::settings().map_or(admit::decide::DEFAULT_FLOOR_MB, |s| s.floor_mb);
     let stopped = admit::enforce_yield(p.policy.yield_grace_s);
     let n = admit::ask_to_yield(floor, rank, "admit sentinel: memory low");
-    eprintln!("admit sentinel: memory low, {n} job(s) asked to give way, {stopped} stopped (asked more than {} s ago)", p.policy.yield_grace_s);
+    admit::err(format_args!("admit sentinel: memory low, {n} job(s) asked to give way, {stopped} stopped (asked more than {} s ago)", p.policy.yield_grace_s));
 }
 
 #[cfg(windows)]
@@ -142,7 +142,7 @@ fn hold(p: &Plan, supervisor: u32) -> ExitCode {
     let bx = match admit::AppsBox::open(admit::APPS_BOX, p.apps) {
         Ok(b) => std::sync::Arc::new(b),
         Err(e) => {
-            eprintln!("admit sentinel: applications box: {e}");
+            admit::err(format_args!("admit sentinel: applications box: {e}"));
             return ExitCode::from(1);
         }
     };
@@ -160,27 +160,27 @@ fn hold(p: &Plan, supervisor: u32) -> ExitCode {
     keep.extend(shell);
     if let Some(s) = shell {
         if let Err(e) = bx.watch(s) {
-            eprintln!("admit sentinel: cannot watch the shell's tree: {e}");
+            admit::err(format_args!("admit sentinel: cannot watch the shell's tree: {e}"));
         }
         // Now that the shell is known: a family reopened from an earlier run that holds it is uncapped at once.
         let _ = bx.rebalance();
     }
     let Some(mut root) = shell else {
-        eprintln!("admit sentinel: no desktop shell in this session: nothing to box");
+        admit::err(format_args!("admit sentinel: no desktop shell in this session: nothing to box"));
         return ExitCode::from(1);
     };
-    eprintln!("admit sentinel: {} process(es) boxed", bx.adopt_tree(root, &keep));
+    admit::err(format_args!("admit sentinel: {} process(es) boxed", bx.adopt_tree(root, &keep)));
     let born = std::sync::Arc::clone(&bx);
     std::thread::spawn(move || {
         while let Some(pid) = born.next_born(u32::MAX) {
             let _ = born.adopt(pid);
         }
         // Never a sentinel that lives on without hearing its boxes: its supervisor starts another.
-        eprintln!("admit sentinel: the boxes' port is gone: starting afresh");
+        admit::err(format_args!("admit sentinel: the boxes' port is gone: starting afresh"));
         std::process::exit(1);
     });
     let (Some(low), Some(high)) = (admit::LowMemory::new(), admit::LowMemory::high()) else {
-        eprintln!("admit sentinel: the kernel's memory events are unavailable");
+        admit::err(format_args!("admit sentinel: the kernel's memory events are unavailable"));
         return ExitCode::from(1);
     };
     loop {
@@ -210,11 +210,11 @@ fn replan(bx: &admit::AppsBox) {
     match decide() {
         Ok(p) => {
             if let Err(e) = bx.set_room(p.apps) {
-                eprintln!("admit sentinel: cap {}: {e}", p.apps.mb());
+                admit::err(format_args!("admit sentinel: cap {}: {e}", p.apps.mb()));
             }
-            println!("{}", describe(&p));
+            admit::out(format_args!("{}", describe(&p)));
         }
-        Err(e) => eprintln!("admit sentinel: {e}"),
+        Err(e) => admit::err(format_args!("admit sentinel: {e}")),
     }
 }
 
@@ -225,17 +225,17 @@ fn hold(p: &Plan, _supervisor: u32) -> ExitCode {
     if std::path::Path::new("/run/systemd/system").is_dir() {
         for (slice, props) in [("user.slice", &user), ("system.slice", &system)] {
             if let Err(e) = admit::set_slice(slice, props) {
-                eprintln!("admit sentinel: {e}");
+                admit::err(format_args!("admit sentinel: {e}"));
                 return ExitCode::from(1);
             }
         }
     } else {
         // Said, never silent (DESIGN.md section 8): without systemd nobody owns the users' cgroups here.
-        eprintln!("admit sentinel: NOT GUARANTEED: no systemd on this machine, no box is held; pressure relief only");
+        admit::err(format_args!("admit sentinel: NOT GUARANTEED: no systemd on this machine, no box is held; pressure relief only"));
     }
     // 150 ms of stall within 1 s: the kernel's own early signal, well before the cap.
     let Some(pressure) = admit::Pressure::new(150_000, 1_000_000) else {
-        eprintln!("admit sentinel: no PSI on this kernel (/proc/pressure/memory): the boxes hold, nothing is relieved early");
+        admit::err(format_args!("admit sentinel: no PSI on this kernel (/proc/pressure/memory): the boxes hold, nothing is relieved early"));
         loop {
             std::thread::park();
         }
@@ -245,7 +245,7 @@ fn hold(p: &Plan, _supervisor: u32) -> ExitCode {
             relieve(p);
             if let Ok(n) = decide() {
                 let _ = admit::set_slice("user.slice", &[format!("MemoryMax={}M", n.apps.mb() + n.shell_mb)]);
-                println!("{}", describe(&n));
+                admit::out(format_args!("{}", describe(&n)));
             }
         }
     }

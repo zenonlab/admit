@@ -12,11 +12,11 @@ pub mod cores;
 pub mod grow;
 pub mod guest;
 mod jobs;
+pub mod meminfo;
 pub use guest::{cgroup_bytes_to_mb, wsl_reads, wsl_unit_cgroup_file};
 pub use jobs::{BUILD_MARK, build_of, ended, listed_as_work, nothing_lost, older_build, links_to, service_of, signal_target, time_worked, unit_in_property};
 pub mod plan;
 pub mod room;
-
 use std::fmt;
 
 /// Something that may still grow: a running job (its declared ceiling) or a reserved process (its cap).

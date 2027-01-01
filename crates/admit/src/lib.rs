@@ -16,7 +16,6 @@
 //! declared (`Job::ceiling_enforced` = false), never pretended.
 
 use std::ffi::OsStr;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,13 +25,16 @@ pub use request::Request;
 pub use admit_decide::{Held, Refusal, Settings};
 /// The pure decisions, for callers that size a job themselves (`admit` the program: learned ceilings).
 pub use admit_decide as decide;
+mod error;
 mod exe;
 mod held;
 mod hold;
 mod listing;
 mod report;
 mod request;
+mod say;
 mod signal;
+pub use error::Error;
 pub use exe::{build_of, hold_while, own_exe, programs_named, supervise};
 use held::held_from;
 pub use hold::Hold;
@@ -40,6 +42,7 @@ use hold::lineage;
 pub use listing::{Running, running};
 use report::WaitReport;
 pub use report::{WAIT_REPORT_VAR, Waiting, granted_cores, waiting};
+pub use say::{err, out};
 pub use signal::{end_group, end_one};
 #[cfg(windows)]
 mod win;
@@ -49,33 +52,6 @@ use win as os;
 mod unix;
 #[cfg(unix)]
 use unix as os;
-
-/// Why a job did not start.
-#[derive(Debug)]
-pub enum Error {
-    /// The machine file is malformed (its path and the line).
-    Settings(String),
-    /// The addition does not hold, and nothing running could free room by ending (or `wait` was false).
-    Refused(Refusal),
-    /// The OS refused something (lock, ledger, spawn, job object), named.
-    Os(String),
-    /// The cores asked can never be given here (the minimum is above every usable core), or `wait` was false while
-    /// jobs at least as important held them: every number said (DESIGN.md section 10).
-    Cores(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Settings(e) => write!(f, "admit: machine file: {e}"),
-            Error::Refused(r) => write!(f, "admit: REFUSED: {r}"),
-            Error::Os(e) => write!(f, "admit: {e}"),
-            Error::Cores(e) => write!(f, "admit: REFUSED: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
 
 /// A running job. Keep it while the child runs: dropping it ends the job's whole process tree on Windows
 /// (KILL_ON_JOB_CLOSE, so a dead caller never leaves an orphan) and removes its ledger entry everywhere.
@@ -483,6 +459,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let settings = settings()?;
     let dir = ledger_dir();
     os::make_ledger_dir(&dir).map_err(|e| Error::Os(format!("ledger {}: {e}", dir.display())))?;
+    let req = &req.with_file_counted();
     let mut configure = Some(configure);
     let mut claim = Claim(None, None);
     let mut report = WaitReport(None);
@@ -495,8 +472,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
     let grace_s = settings.policy(admit_decide::plan::Profile::Desktop).map_or(admit_decide::plan::Policy::of(admit_decide::plan::Profile::Desktop).yield_grace_s, |p| p.yield_grace_s);
     // Idle measurement (DESIGN.md section 12): each opted-in job's first sample of this window (unix ms, cpu ms).
     let mut samples: std::collections::HashMap<PathBuf, (u64, u64)> = std::collections::HashMap::new();
-    let began = std::time::Instant::now();
-    let mut reported = std::time::Instant::now();
+    let (began, mut reported) = (std::time::Instant::now(), std::time::Instant::now());
     // The « outside only » mark of the claim written (`None` = no claim written yet).
     let mut claim_outside: Option<bool> = None;
     // This process and its ancestors: never counted, waited for or asked to yield (their ceiling holds this request).
@@ -687,7 +663,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                         admit_decide::Force::Now => {
                             forced.push(path.clone());
                             let done = os::stop_job(*pid, e.key.as_deref());
-                            eprintln!("admit: {}: {} asked {} s ago did not give way: {}", req.name, e.name, asked_s.unwrap_or(0), if done { "STOPPED by the door" } else { "could NOT be stopped (named, not hidden)" });
+                            crate::err(format_args!("admit: {}: {} asked {} s ago did not give way: {}", req.name, e.name, asked_s.unwrap_or(0), if done { "STOPPED by the door" } else { "could NOT be stopped (named, not hidden)" }));
                         }
                         admit_decide::Force::In(ms) => next_force = Some(next_force.map_or(ms, |n| n.min(ms))),
                         admit_decide::Force::Nothing => {}
@@ -706,7 +682,7 @@ pub fn run(req: &Request, program: impl AsRef<OsStr>, configure: impl FnOnce(&mu
                 // Never a silent wait: every `wait-report-s`, what it waits for and who holds the room.
                 let every = std::time::Duration::from_secs(settings.wait_report_s);
                 if admit_decide::report_due(settings.wait_report_s, reported.elapsed().as_millis(), began.elapsed().as_millis()) {
-                    eprintln!("{}", admit_decide::waiting_report(req.name, want, began.elapsed().as_secs(), &refusal));
+                    crate::err(format_args!("{}", admit_decide::waiting_report(req.name, want, began.elapsed().as_secs(), &refusal)));
                     reported = std::time::Instant::now();
                 }
                 // 🛑 Watched BEFORE the lock is dropped: a claim removed in between is still seen, never missed.

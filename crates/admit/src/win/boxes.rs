@@ -240,7 +240,7 @@ impl AppsBox {
             }
         }
         if deaf > 0 {
-            eprintln!("admit: {name}: {deaf} box(es) refuse to report births and warnings: seen by the look every {} s only", LOOK_EVERY.as_secs());
+            crate::err(format_args!("admit: {name}: {deaf} box(es) refuse to report births and warnings: seen by the look every {} s only", LOOK_EVERY.as_secs()));
         }
         b.set_room(room)?;
         Ok(b)

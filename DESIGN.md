@@ -78,8 +78,10 @@ Attacks measured on a real Windows desktop (2026-12-09), each one a test:
 Pages of a file on a disk (2027-01-01). Attack: an AI model of 17 GB mapped from its file, in a job whose ceiling was 9:
 the kernel charges those pages to the job, drops them at the ceiling and reads them again, for each word, with memory
 free beside it. Answer: the caller says them (`Request::file_mb`), the scope's limit carries them on top of the ceiling,
-and nobody reserves them, since the kernel takes them back alone; a job's use is counted without them
-(`grow::held_mb`; a RAM disk stays counted). Tests: `file_pages`, `pages_of_a_file_on_a_disk_are_not_held_but_a_ram_disk_is`.
+and the door reserves them while the job runs (`Request::with_file_counted`): the kernel can take them back, but the job
+reads them again at once, and a full machine then does nothing else. Left out of the addition for a few hours the same
+day, a 17 GB model started on a machine without room for it. A job's use is counted without them, since the kernel calls
+them available (`grow::held_mb`; a RAM disk stays counted). Tests: `file_pages`, `pages_of_a_file_on_a_disk_are_not_held_but_a_ram_disk_is`.
 
 ## 4. The sentinel (the one exception to "no daemon")
 admit stays a library compiled into programs. A freeze cannot be prevented without someone holding the boxes,

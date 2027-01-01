@@ -35,6 +35,15 @@ fn role() {
     }
 }
 
+/// A machine of its own for one test: its file, its ledger.
+fn machine(name: &str, conf: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("machine.conf"), conf).unwrap();
+    base
+}
+
 fn admit(base: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_admit"));
     c.env("ADMIT_MACHINE_CONF", base.join("machine.conf")).env("ADMIT_LEDGER", base.join("ledger")).env_remove("ADMIT_CORES");
@@ -47,10 +56,7 @@ fn admit(base: &Path) -> Command {
 #[cfg(windows)]
 #[test]
 fn a_learned_job_measures_itself_and_grows_at_its_ceiling() {
-    let base = std::env::temp_dir().join(format!("admit-learn-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    std::fs::write(base.join("machine.conf"), "floor-mb 0\nlearn-first-mb 64\n").unwrap();
+    let base = machine("admit-learn", "floor-mb 0\nlearn-first-mb 64\n");
     let me = me();
     let learn = |args: &[&str], role: &str| {
         let o = admit(&base).env("ADMIT_LEARNED", base.join("learned")).arg("run").args(args).arg("--").args(role_args(&me)).env(ROLE, role).output().unwrap();
@@ -79,10 +85,7 @@ fn a_learned_job_measures_itself_and_grows_at_its_ceiling() {
 /// in the machine file is a named refusal; macOS has no box and says so.
 #[test]
 fn the_sentinel_plans_from_measurements_and_refuses_a_typo() {
-    let base = std::env::temp_dir().join(format!("admit-plan-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    std::fs::write(base.join("machine.conf"), "floor-mb 512\nprofile small\nreserve-system 1024\n").unwrap();
+    let base = machine("admit-plan", "floor-mb 512\nprofile small\nreserve-system 1024\n");
     assert_eq!(admit(&base).args(["sentinel", "x"]).output().unwrap().status.code(), Some(2));
     let o = admit(&base).args(["sentinel", "--plan"]).output().unwrap();
     let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
@@ -102,10 +105,7 @@ fn the_sentinel_plans_from_measurements_and_refuses_a_typo() {
 /// Profile `small`: one heavy job at a time. A second job refused with --no-wait while the first runs, named.
 #[test]
 fn a_small_machine_runs_one_heavy_job_at_a_time() {
-    let base = std::env::temp_dir().join(format!("admit-small-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    std::fs::write(base.join("machine.conf"), "floor-mb 0\nprofile small\n").unwrap();
+    let base = machine("admit-small", "floor-mb 0\nprofile small\n");
     let me = me();
     let mark = base.join("first");
     let first = admit(&base).args(["run", "--name", "first", "--max", "64", "--"]).args(role_args(&me)).env(ROLE, format!("yield:{}", mark.display())).spawn().unwrap();
@@ -344,10 +344,7 @@ fn role_args<'a>(me: &'a Path) -> [&'a str; 5] {
 
 #[test]
 fn the_program_is_the_same_door() {
-    let base = std::env::temp_dir().join(format!("admit-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
+    let base = machine("admit-cli", "floor-mb 0\n");
     let me = me();
 
     // Usage.
@@ -437,10 +434,7 @@ fn stopping_the_service_stops_the_job_it_started() {
         eprintln!("not measured: needs root and systemd (ADMIT_REQUIRE_CEILING=1)");
         return;
     }
-    let base = std::env::temp_dir().join(format!("admit-service-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    std::fs::write(base.join("machine.conf"), "floor-mb 0\n").unwrap();
+    let base = machine("admit-service", "floor-mb 0\n");
     let (unit, mark) = (format!(r"admit-service\x2d{}", std::process::id()), base.join("started"));
     // The name carries an escape, like every service a desktop makes of an autostart entry (2026-12-27).
     let env = |k: &str, v: String| format!("--setenv={k}={v}");
@@ -476,4 +470,30 @@ fn stopping_the_service_stops_the_job_it_started() {
     assert!(systemctl("stop"));
     until("the job outlived its service: its room is held by nobody", &|| served() == 0);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Nobody reads what the door says any more (a caller that ended, `| head`): the line is lost, the end is not. Paid on
+/// 2027-01-01: the thread that saw the command die panicked while saying it, and `admit run` waited for an hour and a half.
+#[cfg(unix)]
+#[test]
+fn an_end_nobody_listens_to_is_still_told() {
+    let base = machine("admit-deaf", "floor-mb 0\n");
+    let (unread, gone) = std::io::pipe().unwrap();
+    drop(unread);
+    let mut c = admit(&base);
+    c.args(["run", "--name", "crasher", "--max", "256", "--"]).args(role_args(&me())).env(ROLE, "abort");
+    let mut c = c.stdout(Stdio::null()).stderr(gone).spawn().unwrap();
+    let began = std::time::Instant::now();
+    let ended = loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            break Some(s);
+        }
+        if began.elapsed().as_secs() >= 8 {
+            c.kill().unwrap();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(ended.and_then(|s| s.code()), Some(134), "the end of a killed command, told to nobody");
 }

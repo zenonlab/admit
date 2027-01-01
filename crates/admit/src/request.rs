@@ -52,11 +52,20 @@ pub struct Request<'a> {
     /// registered without waiting for room (it is already out of « memory left »), counted as held, and freed
     /// when the owner, asked to give way, releases it (`admit hold`).
     pub lease: bool,
-    /// Pages the job reads from FILES it maps (a model bigger than the memory asked), MB. The kernel drops them by
-    /// itself, so they are never reserved nor counted as held; but Linux charges them to the job's scope, whose limit
-    /// is `max_mb` + `file_mb`: without it the job reads its file again and again inside its ceiling, with memory free
+    /// Pages the job reads from FILES it maps (a model bigger than the memory asked), MB. RESERVED like `beside_mb`, when
+    /// it asks and while it runs: the kernel can drop them, but a job that reads them again and again on a full machine
+    /// freezes it. Linux charges them to the job's scope, whose limit is `max_mb` + `file_mb`: without it the job reads its file again and again inside its ceiling, with memory free
     /// beside it (2027-01-01: no answer in 222 s). Windows and macOS never charge them: nothing to do there.
     pub file_mb: u64,
+}
+
+impl Request<'_> {
+    /// The request as the ADDITION sees it: its file pages are room it takes beside its ceiling.
+    /// 🛑 The ONE place they enter the count (room asked, claim, ledger): NEVER leave them out because the kernel can
+    /// drop them. 2027-01-01: left out, a 17 GB model started on a machine with no room for it.
+    pub(crate) fn with_file_counted(&self) -> Self {
+        Request { beside_mb: self.beside_mb.saturating_add(self.file_mb), ..self.clone() }
+    }
 }
 
 /// Every field at its safe value, so a caller writes `Request { name, max_mb, ..Default::default() }` and a field

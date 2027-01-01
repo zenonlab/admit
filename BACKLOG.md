@@ -14,5 +14,6 @@ One line per open item: `- [ ] <binary sentence>`; a closed item becomes `- [x]`
 - [x] A RUNNING job near its ceiling is given the room nobody holds (`Hold::grow`, 2026-12-23), finish line: forge and `admit run --learn` call it, the ledger counts it before the kernel gives it, a waiting request of the same priority keeps its room, `spec/Door.tla` (`DoorGrow` green, `DoorGrowBlind` past the capacity). Known limit: looked at once a second; a job that takes gigabytes faster still fails at its ceiling and is started again with more.
 
 - Split every code file above 800 lines (2026-12-22, `assay gates` file-size): each one holds a `file-size ... ceiling` line of .assay-gates, lowered as it shrinks; the line leaves once its file is under 800.
-- [ ] `admit status | head -3` ends cleanly, never with a panic on a closed pipe (seen 2027-01-01 under Linux).
+- [x] `admit status | head -3` ends cleanly, never with a panic on a closed pipe (seen 2027-01-01 under Linux; the same panic left `admit run` waiting for ever). Every line goes through `say.rs`, refused elsewhere by a test.
 - [x] Killing `admit run` under Linux ends the program it started, as the Windows job does (seen 2027-01-01: the killed door left its child alive with about 19 GB, and its ledger entry gone: memory nobody counts). Done: every job has a keeper (DESIGN.md section 12, `tests/owner.rs`).
+- [x] Under Linux the door reads the swap too (2027-01-01): what sits in the swap is taken off `MemAvailable` (`admit_decide::meminfo`, test `what_sits_in_the_swap_is_not_room`, seen red).
