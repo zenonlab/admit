@@ -23,8 +23,19 @@ fn role() {
             let v = vec![1u8; r[4..].parse::<usize>().unwrap() << 20];
             std::process::exit(i32::from(v[v.len() / 2] != 1));
         }
-        Ok(r) if r.starts_with("yield:") => {
-            let mark = &r[6..];
+        Ok(r) if r.starts_with("yield:") || r.starts_with("deaf:") => {
+            let (kind, mark) = r.split_once(':').unwrap();
+            #[cfg(unix)]
+            if kind == "deaf" {
+                unsafe extern "C" {
+                    fn signal(number: i32, handler: usize) -> usize;
+                }
+                const SIGTERM: i32 = 15;
+                const IGNORED: usize = 1;
+                // SAFETY: plain libc call, before any thread of ours.
+                unsafe { signal(SIGTERM, IGNORED) };
+            }
+            let _ = kind;
             if std::fs::metadata(mark).is_err() {
                 std::fs::write(mark, "").unwrap();
                 std::thread::sleep(std::time::Duration::from_secs(60));
@@ -446,7 +457,7 @@ fn stopping_the_service_stops_the_job_it_started() {
         .args([manager, "--quiet", "--collect", &format!("--unit={unit}")])
         .arg(env("ADMIT_MACHINE_CONF", base.join("machine.conf").display().to_string()))
         .arg(env("ADMIT_LEDGER", base.join("ledger").display().to_string()))
-        .arg(env(ROLE, format!("yield:{}", mark.display())))
+        .arg(env(ROLE, format!("deaf:{}", mark.display())))
         .arg(env!("CARGO_BIN_EXE_admit"))
         .args(["run", "--name", "served", "--max", "64", "--"])
         .args(role_args(&me()))
@@ -467,8 +478,10 @@ fn stopping_the_service_stops_the_job_it_started() {
     assert!(systemctl("restart"));
     until("the restarted service never started its job again", &|| mark.exists());
     until("the job outlived the restart of its service", &|| served() == one);
+    let asked = std::time::Instant::now();
     assert!(systemctl("stop"));
     until("the job outlived its service: its room is held by nobody", &|| served() == 0);
+    assert!(asked.elapsed().as_secs() < 20, "a job deaf to SIGTERM held its room for {:?}", asked.elapsed());
     let _ = std::fs::remove_dir_all(&base);
 }
 

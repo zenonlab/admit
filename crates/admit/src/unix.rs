@@ -441,6 +441,9 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             // The rank's kernel weight (DESIGN.md section 10): the human's work gets the cores first. ⚠️ NEVER a
             // CPUQuota: a capped job is slower even on an idle machine.
             c.arg(format!("--property=CPUWeight={}", admit_decide::cores::linux_cpu_weight(req.priority)));
+            // ⚠️ A job deaf to SIGTERM (a model being read from its file) is killed soon, never after systemd's own 45 to
+            // 90 s: its memory would stay held, and the machine would wait for it to switch off (2027-01-01).
+            c.arg("--property=TimeoutStopSec=5");
             // Stopping the service this runs in stops the job too (Windows: the job object dies with its holder).
             let mine = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
             if let Some(service) = admit_decide::service_of(&mine, root) {
