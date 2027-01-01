@@ -25,6 +25,9 @@ Every term is a ceiling the kernel enforces, so the addition stays true whatever
 | Linux | `MemAvailable` (and commit left under strict overcommit) | systemd scope `MemoryMax` (execs in place) | `pidfd_open` + inotify in one `poll` |
 | macOS | `kern.memorystatus_level` of `hw.memsize` | none: declared (`Job::ceiling_enforced` is false) | `kqueue` `NOTE_EXIT` + `EVFILT_VNODE` on the ledger |
 
+A job never outlives the program that started it, however that program ends (`kill -9` included): the kernel ends it on
+Windows, a keeper born with it on Linux and macOS. Dropping the `Hold` ends it too.
+
 A waiting request wakes when a holder ends OR the ledger changes (a claim gone: the more important request started
 or gave up), watched from under the machine lock so no change is missed. A claim alone, with no job
 running, is waited for, never refused at once. Memory held OUTSIDE the door (programs that never asked it) is

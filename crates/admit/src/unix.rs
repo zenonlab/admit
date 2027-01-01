@@ -4,6 +4,7 @@
 //! Signatures from the Linux and Apple manual pages; every call writes only into locals of the size given.
 #![allow(unsafe_code)]
 
+mod keeper;
 use std::ffi::{OsStr, c_int};
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -363,10 +364,14 @@ pub fn entry_held(path: &Path) -> Option<bool> {
     (io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock).then_some(true)
 }
 
-/// Nothing to hold on Unix: the scope lives with its processes and systemd collects it.
-pub struct Kernel;
+/// The owner's end of the job (`keeper`): dropped or gone, the job ends. The scope itself is collected by systemd.
+pub struct Kernel(keeper::Owner);
 
 impl Kernel {
+    pub fn end(&self) {
+        self.0.end();
+    }
+
     /// The most the scope ever held (cgroup v2 `memory.peak`, Linux 5.19+), read while `pid` lives in it;
     /// `None` once it ended (systemd collects the scope), on macOS, or without a scope.
     pub fn peak_mb(&self, pid: u32) -> Option<u64> {
@@ -401,8 +406,8 @@ impl Kernel {
     }
 }
 
-/// How the command is wrapped: the systemd unit name when a hard ceiling is placed.
-pub struct Plan(Option<String>);
+/// How the command is wrapped: the systemd unit name when a hard ceiling is placed, and the owner's end of its keeper.
+pub struct Plan(Option<String>, io::Result<keeper::Owner>);
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -413,6 +418,14 @@ fn systemd_run() -> Option<PathBuf> {
         return None;
     }
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("systemd-run")).find(|f| f.is_file()))
+}
+
+/// Where the manager that makes the scope keeps it (cgroup v2).
+fn scope_folder(root: bool, slice: &str, unit: &str) -> PathBuf {
+    // SAFETY: a plain value.
+    let uid = unsafe { geteuid() };
+    let manager = if root { String::new() } else { format!("user.slice/user-{uid}.slice/user@{uid}.service/") };
+    Path::new("/sys/fs/cgroup").join(format!("{manager}{slice}/{unit}.scope"))
 }
 
 pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
@@ -426,7 +439,9 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             if !root {
                 c.arg("--user");
             }
-            c.args(["--scope", "--quiet", "--collect"]).arg(format!("--unit={unit}"));
+            // systemd's own default, written: the keeper names the scope's folder.
+            let slice = if root { "system.slice" } else { "app.slice" };
+            c.args(["--scope", "--quiet", "--collect"]).arg(format!("--unit={unit}")).arg(format!("--slice={slice}"));
             c.arg(format!("--property=MemoryMax={}M", req.max_mb)).arg("--property=MemorySwapMax=0");
             // The rank's kernel weight (DESIGN.md section 10): the human's work gets the cores first. ⚠️ NEVER a
             // CPUQuota: a capped job is slower even on an idle machine.
@@ -437,16 +452,23 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
                 c.arg(format!("--property=BindsTo={service}")).arg(format!("--property=After={service}"));
             }
             c.arg("--").arg(program);
-            (c, Plan(Some(unit)))
+            let owner = keeper::keep(&mut c, Some(&scope_folder(root, slice, &unit)));
+            (c, Plan(Some(unit), owner))
         }
-        None => (Command::new(program), Plan(None)),
+        None => {
+            let mut c = Command::new(program);
+            let owner = keeper::keep(&mut c, None);
+            (c, Plan(None, owner))
+        }
     }
 }
 
 pub fn spawn(mut cmd: Command, plan: Plan, _req: &crate::Request) -> Result<(Child, Kernel, String, bool), String> {
+    // 🛑 No keeper, no job: started without one it could outlive its owner.
+    let owner = plan.1.map_err(|e| format!("keeper: {e}"))?;
     let child = cmd.spawn().map_err(|e| format!("start: {e}"))?;
     let ceiling = plan.0.is_some();
-    Ok((child, Kernel, plan.0.unwrap_or_default(), ceiling))
+    Ok((child, Kernel(owner), plan.0.unwrap_or_default(), ceiling))
 }
 
 /// The ledger folder watched for a change (an entry or a claim created, removed, renamed). 🛑 MUST be created

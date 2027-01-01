@@ -6,6 +6,9 @@ use super::*;
 pub struct Kernel(pub(super) Owned);
 
 impl Kernel {
+    /// Nothing to ask: the job object is ours alone, its handle closing ends the tree (KILL_ON_JOB_CLOSE), our death included.
+    pub fn end(&self) {}
+
     /// PeakJobMemoryUsed of the job (MB): the most its processes ever committed at once, kept by the kernel
     /// for the job's whole life, read after the exit too.
     pub fn peak_mb(&self, _pid: u32) -> Option<u64> {

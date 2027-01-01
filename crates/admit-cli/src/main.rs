@@ -148,13 +148,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// Unix: SIGKILL to the command's process group (it leads its own group, set at start): a command that ignored
-/// SIGTERM would hold the room forever. Windows: nothing here, the caller drops the hold, which closes the job
-/// and ends the whole tree (KILL_ON_JOB_CLOSE).
-fn stop_tree(pid: u32) {
-    admit::end_group(pid);
-}
-
 /// One look at a learned job: its biggest peak so far, and whether it ever hit its ceiling.
 fn look(h: &admit::Hold, peak: &mut Option<u64>, hit: &mut bool) {
     if let Some(p) = h.peak_mb() {
@@ -221,11 +214,6 @@ fn run(a: &Args) -> ExitCode {
     loop {
         let job = admit::run(&req, &a.program, |c| {
             c.args(&a.rest);
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                c.process_group(0);
-            }
         });
         let (mut child, hold) = match job {
             Ok(j) => j.into_parts(),
@@ -245,7 +233,6 @@ fn run(a: &Args) -> ExitCode {
         let mut peak: Option<u64> = None;
         let mut hit = false;
         // The kernel says when the command ends (a waiting thread); the main thread looks for an ask each turn.
-        let pid = child.id();
         let (tx, rx) = mpsc::channel();
         // The ask to give way is a ledger write: a watching thread wakes this loop at once (`None`), never a
         // fixed look (2026-12-20: a bench copy of rank 2 waited 568 ms behind a once-a-second look).
@@ -322,14 +309,12 @@ fn run(a: &Args) -> ExitCode {
                 if !admit::decide::restarts_when_asked(a.yields, a.idle_stop) {
                     // Its owner starts it again when needed: admit never restarts a stopped job on its own.
                     eprintln!("admit: STOPPED: {who} waits for the memory {} held (idle, or held past hold-limit-s); start it again when needed", a.name);
-                    stop_tree(pid);
                     drop(hold);
                     let _ = waiter.join();
                     return ExitCode::from(IDLE_STOPPED);
                 }
                 eprintln!("admit: GAVE WAY: {who} matters more and waits for the memory {} holds; it starts again once there is room", a.name);
-                stop_tree(pid);
-                // Windows: closing the job ends the whole tree (KILL_ON_JOB_CLOSE); the waiter then returns.
+                // The hold dropped ends the whole job; the waiter then returns.
                 drop(hold);
                 let _ = waiter.join();
                 break;
@@ -447,7 +432,6 @@ fn hold(args: &[String]) -> ExitCode {
                 hold.decline_ask();
                 continue;
             }
-            stop_tree(child.id());
             drop(hold);
             let _ = child.kill();
             let _ = child.wait();

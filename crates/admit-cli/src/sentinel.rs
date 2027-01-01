@@ -70,6 +70,23 @@ fn mode(args: &[String]) -> Option<Mode> {
     }
 }
 
+/// DECLARED time: no event tells that the desktop's shell is there (`GetShellWindow` can only be asked).
+#[cfg(windows)]
+const SHELL_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 🛑 At logon the task may start BEFORE the desktop: wait for it, never leave. On 2026-12-26 the sentinel started
+/// 0.5 s before the shell, left five times in a row, and the machine had no box for four days: the Task Scheduler does
+/// not start again a program that ran and returned an error. Its supervisor's end still ends this wait (`hold_while`).
+#[cfg(any(windows, test))]
+fn first_seen<T>(mut look: impl FnMut() -> Option<T>, mut pause: impl FnMut()) -> T {
+    loop {
+        if let Some(seen) = look() {
+            return seen;
+        }
+        pause();
+    }
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     let held_by = match mode(args) {
         None => {
@@ -90,6 +107,9 @@ pub fn main(args: &[String]) -> ExitCode {
         Some(Mode::Plan) => None,
         Some(Mode::Hold(parent)) => {
             admit::hold_while(parent);
+            // Before anything is measured: the machine's profile and the boxes both read the desktop.
+            #[cfg(windows)]
+            first_seen(admit::shell_pid, || std::thread::sleep(SHELL_LOOK));
             Some(parent)
         }
     };
@@ -238,7 +258,32 @@ fn hold(_: &Plan, _: u32) -> ExitCode {
 
 #[cfg(test)]
 mod sentinel_tests {
-    use super::{Mode, mode};
+    use super::{Mode, first_seen, mode};
+
+    /// A desktop that comes late is waited for, one look at a time; one already there costs no pause.
+    #[test]
+    fn a_late_desktop_is_waited_for_never_given_up() {
+        for late in [0u32, 1, 40] {
+            let (mut looks, mut pauses) = (0u32, 0u32);
+            let seen = first_seen(
+                || {
+                    looks += 1;
+                    (looks > late).then_some(looks)
+                },
+                || pauses += 1,
+            );
+            assert_eq!((seen, pauses), (late + 1, late));
+        }
+    }
+
+    /// The scheduler never restarts a program that returned an error: only a repetition brings a dead sentinel back.
+    #[test]
+    fn the_windows_task_repeats_without_ever_doubling_the_sentinel() {
+        let task = include_str!("../../../service/admit-sentinel.xml");
+        let logon = task.split("<LogonTrigger>").nth(1).and_then(|t| t.split("</LogonTrigger>").next()).expect("a logon trigger");
+        assert!(logon.contains("<Interval>PT5M</Interval>"), "{logon}");
+        assert!(task.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+    }
 
     /// `--plan` is the safe first thing to run on any machine: read as "hold" it would box the session for real.
     #[test]

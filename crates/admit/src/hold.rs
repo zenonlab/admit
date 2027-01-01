@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// What a job holds besides its child: its ledger entry and its kernel ceiling. Dropping it removes the entry
-/// and (Windows) closes the job, ending what is left of the tree. Kept apart from the `Child` so a caller can
+/// What a job holds besides its child: its ledger entry and its kernel ceiling. Dropping it ENDS what is left of the
+/// job, then removes the entry; its process gone, whatever ended it, the kernel does the same (the three systems). Kept apart from the `Child` so a caller can
 /// wait for the child on one thread and watch the hold on another (`Job::into_parts`).
 pub struct Hold {
     pub(crate) entry: PathBuf,
@@ -136,6 +136,8 @@ pub(crate) fn lineage() -> Vec<u32> {
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        // First: memory still held is never taken out of the ledger.
+        self.kernel.end();
         // The job's life lock (if the job still runs: Windows refuses the delete) is the kernel's: a later reader
         // removes the entry once the job is gone.
         remove_entry(&self.entry);
