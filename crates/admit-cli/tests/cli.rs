@@ -427,7 +427,8 @@ fn without_a_machine_file_the_floor_is_sized_on_this_machine() {
 }
 
 /// Linux: the job lives in its own systemd scope, outside the service that started `admit run`. Stopping that service
-/// stops the job and frees its room (2026-12-22: the job went on, the next one waited 600 s for its place). Root only
+/// stops the job and frees its room (2026-12-22: the job went on, the next one waited 600 s for its place), and so does
+/// restarting it (2027-01-01: the first job lived on beside the second). Asked for
 /// (CI job with ADMIT_REQUIRE_CEILING), like every test of a real scope.
 #[cfg(target_os = "linux")]
 #[test]
@@ -443,8 +444,12 @@ fn stopping_the_service_stops_the_job_it_started() {
     let (unit, mark) = (format!(r"admit-service\x2d{}", std::process::id()), base.join("started"));
     // The name carries an escape, like every service a desktop makes of an autostart entry (2026-12-27).
     let env = |k: &str, v: String| format!("--setenv={k}={v}");
+    // An ordinary account has its own manager: the same rule, one manager lower.
+    let root = std::fs::read_to_string("/proc/self/status").unwrap().lines().any(|l| l.starts_with("Uid:\t0\t"));
+    let manager = if root { "--system" } else { "--user" };
+    let systemctl = |verb: &str| Command::new("systemctl").args([manager, verb, &unit]).status().unwrap().success();
     let started = Command::new("systemd-run")
-        .args(["--quiet", "--collect", &format!("--unit={unit}")])
+        .args([manager, "--quiet", "--collect", &format!("--unit={unit}")])
         .arg(env("ADMIT_MACHINE_CONF", base.join("machine.conf").display().to_string()))
         .arg(env("ADMIT_LEDGER", base.join("ledger").display().to_string()))
         .arg(env(ROLE, format!("yield:{}", mark.display())))
@@ -462,7 +467,13 @@ fn stopping_the_service_stops_the_job_it_started() {
         }
     };
     until("the job never started", &|| mark.exists());
-    assert!(Command::new("systemctl").args(["stop", &unit]).status().unwrap().success());
-    until("the job outlived its service: its room is held by nobody", &|| !String::from_utf8_lossy(&admit(&base).arg("status").output().unwrap().stdout).contains("served"));
+    let served = || String::from_utf8_lossy(&admit(&base).arg("status").output().unwrap().stdout).matches("served").count();
+    let one = served();
+    std::fs::remove_file(&mark).unwrap();
+    assert!(systemctl("restart"));
+    until("the restarted service never started its job again", &|| mark.exists());
+    until("the job outlived the restart of its service", &|| served() == one);
+    assert!(systemctl("stop"));
+    until("the job outlived its service: its room is held by nobody", &|| served() == 0);
     let _ = std::fs::remove_dir_all(&base);
 }

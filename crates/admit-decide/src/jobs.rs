@@ -73,6 +73,19 @@ pub fn unit_in_property(name: &str) -> String {
     name.replace('\\', "\\\\")
 }
 
+/// The links that make a job's scope end with `service`, given the first line of `systemd-run --version`.
+///
+/// 🛑 `BindsTo` alone follows a stop and a crash, NEVER a restart: systemd hands a restart on as a restart, which a
+/// scope cannot do, and drops it (2027-01-01, measured on systemd 263: a service restarted, its job lived on with 31 GB
+/// of card memory and nobody left to stop it). `StopPropagatedFrom` is what turns a restart into a stop; before systemd
+/// 249 it does not exist and naming it would have the scope refused.
+pub fn links_to(service: &str, version: &str) -> Vec<String> {
+    let number = version.split_whitespace().nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
+    let unit = unit_in_property(service);
+    let known = if number.is_some_and(|n| n >= 249) { &["BindsTo", "After", "StopPropagatedFrom"][..] } else { &["BindsTo", "After"] };
+    known.iter().map(|link| format!("--property={link}={unit}")).collect()
+}
+
 /// What a signal is sent to: `pid` alone, or the group it leads (`group`, a negative number, kill(2)). `None` = refused.
 /// 🛑 0 is the caller's OWN group and -1 EVERY process of the machine: neither is ever a target, nor process 1, nor a
 /// number too big for a pid, which would turn negative (2026-12-23: a whole server ended by `kill(-1)`).
@@ -155,6 +168,18 @@ mod tests {
     fn a_unit_name_with_an_escape_keeps_it_through_systemd_s_reading() {
         assert_eq!(unit_in_property("a.service"), "a.service");
         assert_eq!(unit_in_property(r"app-first\x2dstart@autostart.service"), r"app-first\\x2dstart@autostart.service");
+    }
+
+    #[test]
+    fn a_job_follows_a_restart_of_its_service_wherever_systemd_can_say_it() {
+        let all = ["--property=BindsTo=a.service", "--property=After=a.service", "--property=StopPropagatedFrom=a.service"];
+        for recent in ["systemd 263 (263-2-arch)", "systemd 249 (249.11-0ubuntu3)", "systemd 257~rc1"] {
+            assert_eq!(links_to("a.service", recent), all, "{recent}");
+        }
+        for old in ["systemd 248 (248.3)", "systemd 247", "", "unreadable"] {
+            assert_eq!(links_to("a.service", old), all[..2], "{old:?}");
+        }
+        assert_eq!(links_to(r"a\x2d.service", "")[0], r"--property=BindsTo=a\\x2d.service");
     }
 
     #[test]

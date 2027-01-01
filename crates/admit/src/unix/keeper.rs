@@ -19,7 +19,11 @@ use std::process::Command;
 
 /// A line or the end of the pipe: the same. `cgroup.kill` ends every process of the scope at once (Linux 5.14+), those
 /// that left the group included; `0` is the keeper's own group, the job's.
-const KEEP: &str = "read -r _; echo 1 > \"$1\"; kill -KILL 0";
+///
+/// 🛑 The signals that ask a whole session or service to end are ignored: they reach the keeper and the owner together
+/// (the keeper lives where the owner does, not in the scope), and a keeper that obeyed them left the job alone. The
+/// owner gone, it ends by itself.
+const KEEP: &str = "trap '' TERM HUP INT; read -r _; echo 1 > \"$1\"; kill -KILL 0";
 const SHELL: &str = "/bin/sh";
 
 unsafe extern "C" {

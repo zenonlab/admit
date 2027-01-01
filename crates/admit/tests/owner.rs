@@ -11,17 +11,18 @@ const ROLE: &str = "ADMIT_OWNER_ROLE";
 /// DECLARED time, for a red only: a job still alive says nothing.
 const LIVES_ON: Duration = Duration::from_secs(10);
 
-/// The job's grandchild reads an input this test never closes. With a real scope asked for, it also leaves the job's
-/// process group: only the scope still holds it.
+/// 🛑 The job's grandchild ends by itself long after `LIVES_ON` only: one that read a pipe of its owner ended with the
+/// owner whatever the door did, and this test saw nothing (2027-01-01). With a real scope asked for, it also leaves the
+/// job's process group: only the scope still holds it.
 fn job() -> String {
     let leaves = if std::env::var_os("ADMIT_REQUIRE_CEILING").is_some() { "setsid " } else { "" };
-    format!("exec 3<&0; {leaves}cat <&3 & echo ready; wait")
+    format!("trap '' TERM; {leaves}sleep 60 & echo ready; wait")
 }
 
 fn start() -> admit::Job {
     let sh = job();
     admit::run(&admit::Request { name: "owned", max_mb: 64, ..Default::default() }, "sh", |c| {
-        c.args(["-c", &sh]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        c.args(["-c", &sh]).stdin(Stdio::null()).stdout(Stdio::piped());
     })
     .expect("admitted")
 }
@@ -49,9 +50,7 @@ fn folder(tag: &str) -> std::path::PathBuf {
 fn role() {
     let Ok(role) = std::env::var(ROLE) else { return };
     let (mut child, hold) = start().into_parts();
-    let keeps_input_open = child.stdin.take();
     let gone = all_gone(child.stdout.take().unwrap(), || if role == "drop" { drop(hold) } else { park(hold) });
-    drop(keeps_input_open);
     std::process::exit(if gone { 0 } else { 3 });
 }
 
@@ -80,8 +79,9 @@ fn a_dropped_hold_ends_the_job_and_all_it_started_never_its_owner() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// `kill -9`, the one end no program can answer. The job is seen gone by the ledger: its life lock is the kernel's.
-/// Sabotage: the keeper's shell not started.
+/// `kill -9`, the one end no program can answer, after the signal a closing session sends to everyone in it, keeper
+/// included (the job here ignores it: only its keeper can end it). The job is seen gone by the ledger: its life lock is the kernel's.
+/// Sabotage: the keeper's shell not started; or its `trap` removed.
 #[test]
 fn a_killed_owner_leaves_no_job_behind() {
     let base = folder("kill");
@@ -89,7 +89,10 @@ fn a_killed_owner_leaves_no_job_behind() {
     let up = BufReader::new(o.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l.ends_with("OWNER UP"));
     assert!(up, "the owner never started its job");
     let entry = std::fs::read_dir(base.join("ledger")).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(|c: char| c.is_ascii_digit())));
-    let entry = std::fs::File::open(entry.expect("the job is in the ledger")).unwrap();
+    let entry = entry.expect("the job is in the ledger");
+    let group = entry.file_name().and_then(|n| n.to_str()?.split('-').next()).expect("the job's first process leads its group").to_owned();
+    let entry = std::fs::File::open(entry).unwrap();
+    assert!(Command::new("kill").args(["-TERM", "--", &format!("-{group}")]).status().unwrap().success());
     o.kill().unwrap();
     o.wait().unwrap();
     // Every process of the job holds this lock: the kernel gives it once the last one is gone.

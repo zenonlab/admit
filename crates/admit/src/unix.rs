@@ -448,8 +448,11 @@ pub fn command(req: &crate::Request, program: &OsStr) -> (Command, Plan) {
             c.arg(format!("--property=CPUWeight={}", admit_decide::cores::linux_cpu_weight(req.priority)));
             // Stopping the service this runs in stops the job too (Windows: the job object dies with its holder).
             let mine = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-            if let Some(service) = admit_decide::service_of(&mine, root).map(admit_decide::unit_in_property) {
-                c.arg(format!("--property=BindsTo={service}")).arg(format!("--property=After={service}"));
+            if let Some(service) = admit_decide::service_of(&mine, root) {
+                static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                let asked = || Command::new(c.get_program()).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+                let version = VERSION.get_or_init(|| asked().unwrap_or_default());
+                c.args(admit_decide::links_to(service, version));
             }
             c.arg("--").arg(program);
             let owner = keeper::keep(&mut c, Some(&scope_folder(root, slice, &unit)));
